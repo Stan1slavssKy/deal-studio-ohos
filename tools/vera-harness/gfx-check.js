@@ -9,6 +9,8 @@ const fs = require('node:fs')
 const path = require('node:path')
 const ts = require(process.env.VERA_TYPESCRIPT_PATH || 'typescript')
 const {createHash} = require('node:crypto')
+const os = require('node:os')
+const {Worker, isMainThread, parentPort, workerData} = require('node:worker_threads')
 
 function retainedSources() {
   const root = path.resolve(__dirname, '../../entry/src/main/ets')
@@ -26,7 +28,7 @@ function retainedSources() {
         const size = fs.statSync(file).size
         bytes += size
         assert(size <= 1024 * 1024 && bytes <= 16 * 1024 * 1024 && sources.size < 512, 'P3 source size bound')
-        sources.set(path.relative(root, file).split(path.sep).join('/'), fs.readFileSync(file, 'utf8'))
+        sources.set(path.relative(root, file).split(path.sep).join('/'), fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n'))
       }
     }
   }
@@ -38,9 +40,28 @@ const retainedPrinter = ts.createPrinter({removeComments: true})
 const retainedParse = (file, text) => ts.createSourceFile(file, text.replace(/\bstruct\s+(?=\w)/g, 'class '), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
 const retainedPrint = node => retainedPrinter.printNode(ts.EmitHint.Unspecified, node, node.getSourceFile()).trim()
 const retainedDigest = sites => createHash('sha256').update(JSON.stringify(sites)).digest('hex')
+const retainedPrintCache = new Map()
 
-function retainedInventory(sources, config) {
+function retainedInventory(sources, config, reference = false) {
   const parsed = new Map([...sources].map(([file, text]) => [file, retainedParse(file, text)]))
+  const printed = new WeakMap()
+  const print = node => {
+    if (!printed.has(node)) {
+      if (reference) printed.set(node, retainedPrint(node))
+      else {
+        const source = node.getSourceFile()
+        let cached = retainedPrintCache.get(source.fileName)
+        if (!cached || cached.text !== source.text) {
+          cached = {text: source.text, nodes: new Map()}
+          retainedPrintCache.set(source.fileName, cached)
+        }
+        const key = node.kind + ':' + node.pos + ':' + node.end
+        if (!cached.nodes.has(key)) cached.nodes.set(key, retainedPrint(node))
+        printed.set(node, cached.nodes.get(key))
+      }
+    }
+    return printed.get(node)
+  }
   const types = new Set(config.types)
   const modules = new Set(config.modules)
   const keys = new Set(config.keys)
@@ -51,13 +72,13 @@ function retainedInventory(sources, config) {
     const hits = []
     const scan = node => {
       if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
-        if (node.moduleSpecifier && modules.has(path.posix.basename(node.moduleSpecifier.text))) hits.push(retainedPrint(node))
+        if (node.moduleSpecifier && modules.has(path.posix.basename(node.moduleSpecifier.text))) hits.push(print(node))
       }
       if ((ts.isClassDeclaration(node) || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) && node.name && types.has(node.name.text)) {
-        hits.push(retainedPrint(node).split('{')[0].trim())
+        hits.push(print(node).split('{')[0].trim())
       }
       if (ts.isIdentifier(node) && types.has(node.text)) hits.push('type ' + node.text)
-      if (protectedBinding(node)) hits.push('binding ' + retainedPrint(node))
+      if (protectedBinding(node)) hits.push('binding ' + print(node))
       if (ts.isPropertyAccessExpression(node) && config.payloadKeys.includes(node.name.text)) hits.push('payload .' + node.name.text)
       if (ts.isElementAccessExpression(node) && ts.isStringLiteral(node.argumentExpression) && config.payloadKeys.includes(node.argumentExpression.text)) hits.push('payload [' + node.argumentExpression.text + ']')
       ts.forEachChild(node, scan)
@@ -89,6 +110,12 @@ function retainedInventory(sources, config) {
   const program = ts.createProgram([...parsed.keys()], {noLib: true, noResolve: false, target: ts.ScriptTarget.Latest,
     experimentalDecorators: true, allowNonTsExtensions: true}, host)
   const checker = program.getTypeChecker()
+  const resolvedTypes = new WeakMap()
+  const sensitiveTypes = new WeakMap()
+  const typeAt = node => {
+    if (!resolvedTypes.has(node)) resolvedTypes.set(node, checker.getTypeAtLocation(node))
+    return resolvedTypes.get(node)
+  }
   const sensitiveType = (type, seen = new Set()) => {
     if (!type || seen.has(type)) return false
     seen.add(type)
@@ -96,11 +123,17 @@ function retainedInventory(sources, config) {
     return (type.types || []).some(t => sensitiveType(t, seen)) ||
       [...(type.aliasTypeArguments || []), ...(type.typeArguments || [])].some(t => sensitiveType(t, seen))
   }
+  const sensitive = type => {
+    if (!type) return false
+    if (!sensitiveTypes.has(type)) sensitiveTypes.set(type, sensitiveType(type))
+    return sensitiveTypes.get(type)
+  }
   for (const [file, source] of parsed) {
     if (file === 'p3-types.ts' || consumers.includes(file)) continue
     let resolved = false
     const scan = node => {
-      if ((ts.isIdentifier(node) || node.type) && sensitiveType(checker.getTypeAtLocation(node))) resolved = true
+      if (!reference && resolved) return
+      if ((ts.isIdentifier(node) || node.type) && sensitive(typeAt(node))) resolved = true
       if (!resolved) ts.forEachChild(node, scan)
     }
     scan(source)
@@ -114,29 +147,46 @@ function retainedInventory(sources, config) {
   for (const file of consumers) {
     const source = parsed.get(file)
     const aliases = new Set()
-    const symbolOf = node => checker.getSymbolAtLocation(node)
+    let contained = new WeakMap()
+    const positive = new WeakSet()
+    const symbols = new WeakMap()
+    const symbolOf = node => {
+      if (reference) return checker.getSymbolAtLocation(node)
+      if (!symbols.has(node)) symbols.set(node, checker.getSymbolAtLocation(node))
+      return symbols.get(node)
+    }
     const origin = node => {
       if (!node) return false
       if (ts.isIdentifier(node) && (types.has(node.text) || aliases.has(symbolOf(node)))) return true
       if (ts.isPropertyAccessExpression(node) && config.payloadKeys.includes(node.name.text)) return true
       if (ts.isElementAccessExpression(node) && ts.isStringLiteral(node.argumentExpression) && config.payloadKeys.includes(node.argumentExpression.text)) return true
-      if (sensitiveType(checker.getTypeAtLocation(node))) return true
+      if (sensitive(typeAt(node))) return true
       if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) || ts.isAsExpression(node) ||
           ts.isTypeAssertionExpression(node) || ts.isNonNullExpression(node) || ts.isParenthesizedExpression(node)) return origin(node.expression)
       return false
     }
     const contains = node => {
-      if (protectedBinding(node) || origin(node)) return true
-      let found = false
-      ts.forEachChild(node, child => { if (contains(child)) found = true })
+      if (!reference && positive.has(node)) return true
+      if (contained.has(node)) return contained.get(node)
+      const found = reference ? protectedBinding(node) || origin(node) || !!ts.forEachChild(node, child => contains(child)) :
+        protectedBinding(node) || !!ts.forEachChild(node, child => contains(child)) || origin(node)
+      contained.set(node, found)
+      if (!reference && found) positive.add(node)
       return found
     }
+    const bindings = []
+    const collectBindings = node => {
+      if (ts.isVariableDeclaration(node) || ts.isParameter(node) || ts.isPropertyDeclaration(node) ||
+          ts.isBindingElement(node) || ts.isBinaryExpression(node) || ts.isForOfStatement(node)) bindings.push(node)
+      ts.forEachChild(node, collectBindings)
+    }
+    if (!reference) collectBindings(source)
     const bind = node => {
       let changed = false
       const add = name => {
         if (ts.isIdentifier(name)) {
           const symbol = symbolOf(name)
-          if (symbol && !aliases.has(symbol)) { aliases.add(symbol); changed = true }
+          if (symbol && !aliases.has(symbol)) { aliases.add(symbol); contained = new WeakMap(); changed = true }
         } else if (ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name)) {
           for (const item of name.elements) if (ts.isBindingElement(item)) add(item.name)
         }
@@ -148,12 +198,18 @@ function retainedInventory(sources, config) {
       if (ts.isForOfStatement(node) && contains(node.expression) && ts.isVariableDeclarationList(node.initializer)) {
         for (const decl of node.initializer.declarations) add(decl.name)
       }
-      ts.forEachChild(node, child => { if (bind(child)) changed = true })
+      if (reference) ts.forEachChild(node, child => { if (bind(child)) changed = true })
+      return changed
+    }
+    const bindAll = () => {
+      if (reference) return bind(source)
+      let changed = false
+      for (const node of bindings) if (bind(node)) changed = true
       return changed
     }
     let rounds = 0
-    while (bind(source)) assert(++rounds <= 64, 'P3 alias convergence bound: ' + file)
-    const nameOf = node => node.name ? retainedPrint(node.name) : ts.isConstructorDeclaration(node) ? 'constructor' : '<lambda>'
+    while (bindAll()) assert(++rounds <= 64, 'P3 alias convergence bound: ' + file)
+    const nameOf = node => node.name ? print(node.name) : ts.isConstructorDeclaration(node) ? 'constructor' : '<lambda>'
     const ownerOf = node => {
       const owners = []
       for (let at = node; at && at !== source; at = at.parent) {
@@ -164,26 +220,26 @@ function retainedInventory(sources, config) {
     const controls = node => {
       const out = []
       for (let at = node.parent; at && at !== source; at = at.parent) {
-        if (ts.isIfStatement(at)) out.unshift('if ' + retainedPrint(at.expression) + (at.elseStatement && node.pos >= at.elseStatement.pos ? ' else' : ' then'))
+        if (ts.isIfStatement(at)) out.unshift('if ' + print(at.expression) + (at.elseStatement && node.pos >= at.elseStatement.pos ? ' else' : ' then'))
         else if (ts.isForStatement(at) || ts.isForOfStatement(at) || ts.isForInStatement(at) || ts.isWhileStatement(at) || ts.isDoStatement(at) ||
           ts.isSwitchStatement(at) || ts.isCaseClause(at) || ts.isConditionalExpression(at) || ts.isTryStatement(at) ||
           ts.isArrowFunction(at) || ts.isFunctionExpression(at)) {
-          out.unshift(retainedPrint(at).split('{')[0].trim())
+          out.unshift(print(at).split('{')[0].trim())
         }
       }
       return out
     }
     const visit = node => {
-      const owner = ownerOf(node)
       if ((node.body && (ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node) || ts.isConstructorDeclaration(node))) ||
-          (ts.isClassDeclaration(node) && node.name && types.has(node.name.text))) bodies[owner] = retainedPrint(node)
+          (ts.isClassDeclaration(node) && node.name && types.has(node.name.text))) bodies[ownerOf(node)] = print(node)
       const site = ts.isCallExpression(node) || ts.isNewExpression(node) || ts.isReturnStatement(node) ||
         ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node) || ts.isAsExpression(node) || ts.isTypeAssertionExpression(node) ||
         ts.isDeleteExpression(node) || ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node) ||
         (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment)
       if (site && contains(node)) {
+        const owner = ownerOf(node)
         if (!inventory[owner]) inventory[owner] = []
-        inventory[owner].push([controls(node), retainedPrint(node)])
+        inventory[owner].push([controls(node), print(node)])
       }
       ts.forEachChild(node, visit)
     }
@@ -262,9 +318,78 @@ function synchronousPathChecks(sources, decisions) {
     'input cost is not a runtime size cap; no hard preemption or whole-path closure claimed')
 }
 
-function retainedPayloadChecks(config) {
+async function retainedInventories(sources, config, changes) {
+  const requested = process.env.VERA_RETAINED_WORKERS
+  const available = os.availableParallelism ? os.availableParallelism() : os.cpus().length
+  const count = requested === undefined ? Math.min(4, available) : Number(requested)
+  assert(Number.isInteger(count) && count >= 1 && count <= 16, 'VERA_RETAINED_WORKERS must be an integer from 1 to 16')
+  const workers = [], results = new Array(changes.length)
+  let next = 0, completed = 0, stopping = false
+  if (count === 1) {
+    for (let i = 0; i < changes.length; i++) results[i] = retainedInventory(new Map([...sources, ...changes[i]]), config)
+  } else try {
+    await new Promise((resolve, reject) => {
+      const fail = error => { stopping = true; reject(error) }
+      for (let i = 0; i < Math.min(count, changes.length); i++) {
+        const worker = new Worker(__filename, {workerData: {retainedInventory: true, sources: [...sources], config}})
+        workers.push(worker)
+        let pending = null
+        const dispatch = () => {
+          if (stopping || next === changes.length) return
+          pending = next++
+          worker.postMessage({id: pending, changes: changes[pending]})
+        }
+        worker.on('error', fail)
+        worker.on('messageerror', fail)
+        worker.on('exit', code => {
+          if (!stopping) fail(Error('P3 inventory worker exited before completion: ' + code))
+        })
+        worker.on('message', message => {
+          if (stopping) return
+          try {
+            assert.notEqual(pending, null, 'P3 inventory worker must have a pending task')
+            assert.equal(message.id, pending, 'P3 inventory worker task identity')
+            assert(!Object.hasOwn(results, pending), 'P3 inventory task completed only once')
+            results[pending] = message.result
+            pending = null
+            completed++
+            if (completed === changes.length) { stopping = true; resolve() }
+            else dispatch()
+          } catch (error) { fail(error) }
+        })
+        dispatch()
+      }
+    })
+  } finally {
+    stopping = true
+    await Promise.allSettled(workers.map(worker => worker.terminate()))
+  }
+  if (process.env.VERA_RETAINED_VERIFY === '1') {
+    for (let i = 0; i < changes.length; i++) {
+      assert.deepEqual(results[i], retainedInventory(new Map([...sources, ...changes[i]]), config, true),
+        'P3 parallel inventory equals independent serial analysis: ' + i)
+    }
+  }
+  return results
+}
+
+async function retainedPayloadChecks(config) {
   const sources = retainedSources()
-  const actual = retainedInventory(sources, config)
+  const changes = [[]]
+  for (const [name, file, before, after, , extraSources] of config.probes) {
+    assert(sources.has(file) ? sources.get(file).includes(before) : before === '', 'P3 probe anchor: ' + name)
+    const change = [[file, sources.has(file) ? sources.get(file).replace(before, after) : after]]
+    const files = new Set([...sources.keys(), file])
+    for (const [extraFile, text] of extraSources || []) {
+      assert(!files.has(extraFile), 'P3 synthetic source must be new: ' + extraFile)
+      files.add(extraFile)
+      change.push([extraFile, text])
+    }
+    changes.push(change)
+  }
+  changes.push(config.files.map(file => [file, '\n  ' + sources.get(file) + '\n']))
+  const inventories = await retainedInventories(sources, config, changes)
+  const actual = inventories[0]
   const check = result => {
     assert.deepEqual(Object.fromEntries(Object.entries(result.discovery).map(([file, sites]) => [file, retainedDigest(sites)])), config.discovery,
       'P3 payload types/imports/consumers changed; review finite native inventory')
@@ -276,15 +401,8 @@ function retainedPayloadChecks(config) {
     }
   }
   check(actual)
-  for (const [name, file, before, after, tracked, extraSources, bodyOnly] of config.probes) {
-    assert(sources.has(file) ? sources.get(file).includes(before) : before === '', 'P3 probe anchor: ' + name)
-    const changed = new Map(sources)
-    changed.set(file, sources.has(file) ? sources.get(file).replace(before, after) : after)
-    for (const [extraFile, text] of extraSources || []) {
-      assert(!changed.has(extraFile), 'P3 synthetic source must be new: ' + extraFile)
-      changed.set(extraFile, text)
-    }
-    const result = retainedInventory(changed, config)
+  for (const [index, [name, , , , tracked, , bodyOnly]] of config.probes.entries()) {
+    const result = inventories[index + 1]
     if (tracked) assert(Object.values(result.inventory).flat().some(([, expression]) => expression === tracked),
       'P3 alias use independently tracked: ' + name)
     if (bodyOnly) {
@@ -296,9 +414,7 @@ function retainedPayloadChecks(config) {
       assert.throws(() => check(result), /P3 /, 'P3 rejects ' + name)
     }
   }
-  const whitespace = new Map(sources)
-  for (const file of config.files) whitespace.set(file, '\n  ' + sources.get(file) + '\n')
-  check(retainedInventory(whitespace, config))
+  check(inventories[inventories.length - 1])
   assert.deepEqual(Object.keys(config.ownership), ['A', 'B', 'C', 'D'])
   assert.equal(config.ownership.B.root, 'authoritative root is a replaceable B slot, not a D payload')
   assert(config.ownership.B.restoration.includes('originalRoot') && config.ownership.B.cells.includes('escaped'))
@@ -461,8 +577,17 @@ function asNumbers(args: RuntimeValue[], i: number): number[] {
 
 module.exports = {retainedSources, retainedInventory, retainedDigest, retainedSummary, retainedPayloadChecks, retainedOwnership, retainedLimits, synchronousPathChecks, gfxRetained}
 
-if (require.main === module) {
-retainedPayloadChecks(gfxRetained)
+if (!isMainThread && workerData && workerData.retainedInventory === true) {
+  const sources = new Map(workerData.sources)
+  parentPort.on('message', ({id, changes}) => {
+    const result = retainedInventory(new Map([...sources, ...changes]), workerData.config)
+    parentPort.postMessage({id, result})
+  })
+}
+
+if (require.main === module && isMainThread) {
+;(async () => {
+await retainedPayloadChecks(gfxRetained)
 const {loadVera} = require('./source-loader')
 const {createRecorder} = require('./gfx-svg')
 const {play} = require('./gfx-run')
@@ -970,4 +1095,5 @@ fs.writeFileSync(path.join(__dirname, 'proofs/widget-rich.svg'), svgOf(richOps, 
 }
 
 console.log('gfx-check ok')
+})().catch(error => { console.error(error); process.exitCode = 1 })
 }

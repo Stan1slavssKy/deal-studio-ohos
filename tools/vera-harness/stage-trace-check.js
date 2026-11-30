@@ -8,6 +8,18 @@ const {loadSource, loadVera, sourceRoot} = require('./source-loader')
 const ts = require(process.env.VERA_TYPESCRIPT_PATH || 'typescript')
 const {createPreview, effectRequest, seedEffects} = require('./preview-fixture')
 const fixtures = new Set()
+const compiledRuntimeCode = new Map()
+function compileRuntime(source, file) {
+  const options = {fileName: file.replace(/\.ets$/, '.ts'),
+    compilerOptions: {target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS}, reportDiagnostics: true}
+  const key = JSON.stringify([source, file, options])
+  if (compiledRuntimeCode.has(key)) return compiledRuntimeCode.get(key)
+  const compiled = ts.transpileModule(source.replace(/^@Concurrent\s*$/gm, ''), options)
+  const errors = (compiled.diagnostics || []).filter(d => d.category === ts.DiagnosticCategory.Error)
+  assert.equal(errors.length, 0, file + ': ' + errors.map(d => ts.flattenDiagnosticMessageText(d.messageText, '\n')).join('\n'))
+  compiledRuntimeCode.set(key, compiled.outputText)
+  return compiled.outputText
+}
 let fixtureId = 0
 const worker = require('./state-io-check').createWorkerFixture('/trace-fixture/vera')
 const traceFile = path.join(sourceRoot, 'runtime/trace/StageTrace.ets')
@@ -231,12 +243,10 @@ function probe(askBeforeCalls = false) {
   function load(file) {
     file = path.resolve(file)
     if (cache.has(file)) return cache.get(file).exports
-    const compiled = ts.transpileModule(fs.readFileSync(file, 'utf8').replace(/^@Concurrent\s*$/gm, ''), {fileName: file.replace(/\.ets$/, '.ts'),
-      compilerOptions: {target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS}, reportDiagnostics: true})
-    assert.deepEqual((compiled.diagnostics || []).filter(d => d.category === ts.DiagnosticCategory.Error), [], file)
+    const code = compileRuntime(fs.readFileSync(file, 'utf8'), file)
     const mod = {exports: {}}
     cache.set(file, mod)
-    new Function('require', 'module', 'exports', 'Date', 'console', compiled.outputText)(id => {
+    new Function('require', 'module', 'exports', 'Date', 'console', code)(id => {
       if (Object.hasOwn(dependencies, id)) return dependencies[id]
       if (id.startsWith('@kit.') || id === 'libllama.so') return forbidden(id)
       assert(id.startsWith('.'), 'unexpected runtime dependency ' + id)
@@ -326,6 +336,93 @@ function effect(id = 1, target = secret) {
 }
 const settle = () => new Promise(resolve => setImmediate(resolve))
 async function main() {
+  await test('runtime code cache keys full source and filename without sharing module state or failed syntax', async () => {
+    const file = path.join(sourceRoot, 'runtime/CacheRegression.ets')
+    const source = 'export const state = {value: 1}; export class Counter { static next() { return state.value++ } }'
+    const before = compiledRuntimeCode.size, code = compileRuntime(source, file)
+    assert.equal(compiledRuntimeCode.size, before + 1)
+    assert.equal(compileRuntime(source, file), code)
+    assert.equal(compiledRuntimeCode.size, before + 1)
+    const execute = code => {
+      const mod = {exports: {}}
+      new Function('module', 'exports', code)(mod, mod.exports)
+      return mod.exports
+    }
+    const first = execute(code), second = execute(compileRuntime(source, file))
+    assert.notStrictEqual(first, second)
+    assert.notStrictEqual(first.Counter, second.Counter)
+    assert.notStrictEqual(first.state, second.state)
+    assert.equal(first.Counter.next(), 1)
+    assert.equal(first.Counter.next(), 2)
+    assert.equal(second.Counter.next(), 1)
+    const changed = compileRuntime(source.replace('value: 1', 'value: 9'), file)
+    assert.equal(execute(changed).Counter.next(), 9)
+    assert.equal(compileRuntime(source, file), code)
+    assert.equal(compiledRuntimeCode.size, before + 2)
+    compileRuntime(source, file.replace('CacheRegression', 'CacheRegressionOther'))
+    assert.equal(compiledRuntimeCode.size, before + 3)
+    compileRuntime(source, file.replace(/\.ets$/, '.ts'))
+    assert.equal(compiledRuntimeCode.size, before + 4, 'full filenames must remain distinct before normalization')
+    const invalid = source + '\nexport const broken = ;'
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.throws(() => compileRuntime(invalid, file), {code: 'ERR_ASSERTION'})
+      assert.equal(compiledRuntimeCode.size, before + 4)
+    }
+    assert.equal(execute(compileRuntime(source, file)).Counter.next(), 1)
+  })
+  await test('preview code cache keeps fresh classes, module state, mocks, options and source syntax checks', async () => {
+    global.ObservedV2 = value => value
+    global.Trace = () => {}
+    const file = path.join(sourceRoot, 'components/VeraPreview.ets'), read = fs.readFileSync
+    const source = renderer.replace('export struct VeraPreview {', 'export struct VeraPreview {\n' +
+      '  fixtureVersion() { return "one" }\n  fixtureConsent() { return ASK_BEFORE_CALLS }') +
+      '\nexport let fixtureExecutions = 0\nexport class FixtureCounter { static next() { return ++fixtureExecutions } }' +
+      '\nexport const fixtureEvaluationValue = fixtureEvaluation()'
+    let current = source, reads = 0, evaluations = 0
+    const runtime = {}, otherRuntime = {}
+    const make = (runtime, askBeforeCalls = false) => createPreview({runtime, askBeforeCalls,
+      mocks: {fixtureEvaluation: () => ({runtime, evaluation: ++evaluations})}})
+    fs.readFileSync = function (input, ...args) {
+      if (input === file) { reads++; return current }
+      return read.call(this, input, ...args)
+    }
+    try {
+      const first = make(runtime), second = make(otherRuntime)
+      assert.equal(reads, 2, 'each fixture must read the current source')
+      assert.notStrictEqual(first.probe, second.probe)
+      assert.notStrictEqual(first.VeraPreview, second.VeraPreview)
+      assert.notStrictEqual(first.VeraPreviewController, second.VeraPreviewController)
+      assert.notStrictEqual(first.VeraPreview.teardowns, second.VeraPreview.teardowns)
+      assert.strictEqual(first.probe.runtime, runtime)
+      assert.strictEqual(second.probe.runtime, otherRuntime)
+      assert.equal(evaluations, 2, 'cached code must still execute the module for every fixture')
+      assert.deepEqual(first.fixtureEvaluationValue, {runtime, evaluation: 1})
+      assert.deepEqual(second.fixtureEvaluationValue, {runtime: otherRuntime, evaluation: 2})
+      assert.equal(first.FixtureCounter.next(), 1)
+      assert.equal(first.FixtureCounter.next(), 2)
+      assert.equal(second.FixtureCounter.next(), 1)
+      assert.equal(first.probe.fixtureVersion(), 'one')
+      assert.equal(first.probe.fixtureConsent(), false)
+      assert.equal(make(runtime, true).probe.fixtureConsent(), true)
+      assert.equal(make(runtime).probe.fixtureConsent(), false)
+      current = source.replace('return "one"', 'return "two"')
+      assert.equal(make(runtime).probe.fixtureVersion(), 'two')
+      current = source + '\nexport const fixtureBroken = ;'
+      const beforeInvalid = evaluations
+      for (let attempt = 0; attempt < 2; attempt++) assert.throws(() => make(runtime), {code: 'ERR_ASSERTION'})
+      current = source.replace(/^  @(LocalBuilder|Builder)\s*$/gm, '')
+      assert.throws(() => make(runtime), /must exclude ArkUI builders/)
+      assert.equal(evaluations, beforeInvalid, 'invalid sources must not execute a module')
+      current = source
+      const restored = make(otherRuntime)
+      assert.equal(evaluations, beforeInvalid + 1)
+      assert.strictEqual(restored.fixtureEvaluationValue.runtime, otherRuntime)
+      assert.equal(restored.probe.fixtureVersion(), 'one')
+      assert.equal(restored.FixtureCounter.next(), 1)
+      assert.strictEqual(restored.probe.runtime, otherRuntime)
+      assert.equal(first.FixtureCounter.next(), 3)
+    } finally { fs.readFileSync = read }
+  })
   await test('disabled by default and disabled helpers neither hash nor traverse payloads', async () => {
     assert.equal(StageTrace.enabled(), false)
     const records = [], digest = StageTrace.digest
@@ -542,6 +639,10 @@ async function main() {
   })
   await test('real previews have independent sessions and disabled rendering never hashes', async () => {
     const records = capture(), first = probe(), second = probe()
+    assert.notStrictEqual(first.runtime.constructor, second.runtime.constructor)
+    assert.notStrictEqual(first.p.constructor, second.p.constructor)
+    assert.notStrictEqual(first.p.constructor.teardowns, second.p.constructor.teardowns)
+    assert.notStrictEqual(first.runtime.registry, second.runtime.registry)
     await loaded(first.p)
     const split = records.length
     await loaded(second.p)

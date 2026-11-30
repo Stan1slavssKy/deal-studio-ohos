@@ -468,17 +468,22 @@ run('Parser recovery: every syntax error in one compile, without cascades',()=>{
     await c.runAttempt('An editable amount log.','');
     assert.equal(c.compiled,true);assertUniform();
     const accepted=c.currentBase();c.generatedSource='function broken(';
-    c.doSave();assert.equal(c.naming,true);assert.equal(c.projects.length,0);assert.equal(c.versions.length,0);
+    await c.doSave();assert.equal(c.naming,true);assert.equal(c.projects.length,0);assert.equal(c.versions.length,0);
     assert.equal(c.saveName,load(path.join(base,'AppName.ets')).suggestAppName(example,c.acceptedRequest));
     assert(c.saveIcon.length>0);c.cancelName();assert.equal(c.naming,false);assert.equal(c.projects.length,0);
-    c.doSave();c.saveName='Amount log';c.confirmName();
+    await c.doSave();c.saveName='Amount log';await c.confirmName();
     assert.equal(c.projects.length,1);assert.equal(c.projects[0].name,'Amount log');assert.equal(c.projects[0].icon,c.saveIcon);
     assert.equal(c.versions.length,1);const saved=c.versions[0];
     assert.deepEqual([saved.source,saved.vbc2,saved.prompt,saved.lastPrompt,saved.origin,saved.composition,saved.metrics],
       [accepted.compiledSource,accepted.compiledVbc2,accepted.requestHistory,accepted.acceptedRequest,accepted.acceptedOrigin,accepted.acceptedComposition,accepted.acceptedMetrics]);
     assert.equal(saved.parentVersionId,'');assert.equal(c.baseVersionId,saved.id);assert.equal(c.baseVersionNumber,1);
     assert.equal(c.nextVersionNumber,2);assert.equal(c.isSaved(),true);assert.equal(c.naming,false);
-    c.doSave();assert.equal(c.projects.length,1);assert.equal(c.versions.length,2);
+    await c.doSave();assert.equal(c.projects.length,1);assert.equal(c.versions.length,1);assert.equal(c.toasts.length,1);
+    const refined=example.replace('size: 25','size: 30');assert.notEqual(refined,example);
+    responses.push(refined);c.prepareRequest('Change the amount to 30.');c.runId++;
+    await c.runAttempt('Change the amount to 30.','');assert.equal(c.compiledSource,refined);assert.equal(c.isSaved(),false);
+    await c.doSave();assert.equal(c.projects.length,1);assert.equal(c.versions.length,2);
+    assert.equal(c.versions[1].source,refined);assert.equal(c.versions[1].vbc2,c.compiledVbc2);assert.equal(c.isSaved(),true);
     assert.equal(c.versions[1].parentVersionId,saved.id);assert.equal(c.baseVersionNumber,2);assert.equal(c.nextVersionNumber,3);
     assert.equal(c.toasts.length,2);return {namedProjects:1,savedVersions:2,acceptedPairPreserved:true,versionAncestry:true};
   });

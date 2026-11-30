@@ -125,7 +125,8 @@ function asNumbers(args: RuntimeValue[], i: number, what: string, most: number):
     ['new unknown thing destructuring', 'runtime/P3SceneProbe.ets', '', 'export function steal(input: Object): void { const {thing: shape} = input; shape.orbit.phaseDeg = 9; }', 'shape.orbit.phaseDeg = 9']
   ]
 }
-retainedPayloadChecks(worldRetained)
+;(async () => {
+await retainedPayloadChecks(worldRetained)
 const {loadVera} = require('./source-loader')
 const {compileVeraSource} = loadVera('VeraCompiler')
 const {VirtualMachine, deserializeVbc2, VeraNumberValue, VeraStringValue, VeraBooleanValue, VeraArrayValue} = loadVera('VeraInterpreter')
@@ -492,7 +493,7 @@ traps(() => host.invoke('std/scene', 'teleport', [], false), 'R0015')
     call('floor', 'surface'), call('sky', 'ink', 42), call('zone', 'goal', 2, 3, 1, 'accent')]))
   const decoded = S.decodeScene(input)
   assert.deepEqual(decoded.bodies.map(b => b.id), ['centre', 'planet', 'walker', 'roamer', 'pilot', 'hull'])
-  assert.deepEqual({...decoded.floor}, {color: 'surface'})
+  assert.deepEqual({...decoded.floor}, {color: 'surface', pattern: '', color2: ''})
   assert.deepEqual({...decoded.sky}, {color: 'ink', stars: 42})
   assert.deepEqual({...decoded.follow}, {target: 'pilot', distance: 5, height: 2})
   assert.deepEqual(decoded.zones.map(z => ({...z})), [{id: 'goal', x: 2, z: 3, r: 1, color: 'accent'}])
@@ -512,7 +513,7 @@ traps(() => host.invoke('std/scene', 'teleport', [], false), 'R0015')
   assert.equal(group.thing.parts[0].x, -0.25)
   const setup = retain(new VeraArrayValue([call('table', 8, 6, 'surface'), call('camera', 0, 4, 8, 0, 0, 0, true)]))
   const setupSpec = S.decodeScene(setup)
-  assert.deepEqual({...setupSpec.table}, {width: 8, depth: 6, color: 'surface'})
+  assert.deepEqual({...setupSpec.table}, {width: 8, depth: 6, color: 'surface', pattern: '', color2: ''})
   assert.deepEqual({...setupSpec.camera}, {x: 0, y: 4, z: 8, lookX: 0, lookY: 0, lookZ: 0, orbit: true})
   const motion = multiplier => retain(new VeraArrayValue([
     call('spin', box('centre', 0, 1), 8 / multiplier),
@@ -2197,3 +2198,4 @@ assert.ok(/stopped when the program starts/.test(smoke) && /two bodies have the 
 }
 
 console.log('world-check ok')
+})().catch(error => { console.error(error); process.exitCode = 1 })
