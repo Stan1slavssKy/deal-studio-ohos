@@ -96,6 +96,47 @@ export function nativeScanCorpus(query: number[], corpus: Float32Array, dimensio
   return nativeLlama.llamaScanCorpus(query, corpus, dimension, count)
 }
 
+/** What one request to the on-device chat model came back with (napi_llama.cpp's LlamaChatRun). */
+export class NativeChatReply {
+  text: string = ''
+  /** "stop", "length", "cancelled" or "error" */
+  finish: string = ''
+  error: string = ''
+  inputTokens: number = 0
+  cachedTokens: number = 0
+  outputTokens: number = 0
+  prefillMs: number = 0
+  decodeMs: number = 0
+}
+
+/** Loads the on-device chat model (LocalModel.ets) on a worker thread; again only when the config differs. */
+export function nativeChatInit(configJson: string): Promise<boolean> {
+  return nativeLlama.llamaChatInit(configJson)
+}
+
+/** One reply, written on a worker thread; `onPiece` shows it as it comes, the result holds all of it. */
+export async function nativeChatRun(paramsJson: string, onPiece: (piece: string) => void): Promise<NativeChatReply> {
+  let native = await nativeLlama.llamaChatRun(paramsJson, onPiece)
+  let out = new NativeChatReply()
+  out.text = native.text
+  out.finish = native.finish
+  out.error = native.error
+  out.inputTokens = native.inputTokens
+  out.cachedTokens = native.cachedTokens
+  out.outputTokens = native.outputTokens
+  out.prefillMs = native.prefillMs
+  out.decodeMs = native.decodeMs
+  return out
+}
+
+export function nativeChatStop(): void {
+  try { nativeLlama.llamaChatStop() } catch (_e) {}
+}
+
+export function nativeChatFree(): void {
+  try { nativeLlama.llamaChatFree() } catch (_e) {}
+}
+
 export class LlamaEngine {
   private initialized: boolean = false
   private generating: boolean = false

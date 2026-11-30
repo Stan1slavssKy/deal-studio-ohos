@@ -11,7 +11,7 @@
 
 import { AgentHost, checkAgent, agentCancellation } from './AgentHost'
 import { repairProgram } from './AgentRepair'
-import { checkSurfaceProgram, checkWorldProgram, surfaceLanguage, worldLanguage, WORLD_COMPONENTS } from './AgentSurface'
+import { checkSurfaceProgram, checkWorldProgram, surfaceLanguage, worldLanguage, WORLD_COMPONENTS, sourceIn } from './AgentSurface'
 import { SCENE_GUIDE } from './AgentScene'
 import { applyRepair } from '../VeraRepair'
 import { compileVeraSource, CompileError } from '../VeraCompiler'
@@ -185,6 +185,63 @@ export async function editSurfaceProgram(source: string, change: string, prompt:
     out.source = current
     out.vbc2 = compileVeraSource(current).vbc2
     out.edits = applied.edits
+    out.failed = ''
+  }
+  out.ms = Date.now() - started
+  return out
+}
+
+const REWRITE_RULES: string = 'Edits of this program could not make the change. Write the whole program again with the ' +
+  'change made, and nothing else changed: keep every other behaviour, the look, and the names and types of the state ' +
+  'fields that stay. Call only phone targets the program already calls or that are among the phone functions found. ' +
+  'Answer with the whole program and nothing before or after it.'
+
+/**
+ * A plain program written again whole with the change made, when neither its section nor edits of it made the change:
+ * the request the on-device model was trained on for that (vera-tuning's program-rewrite, captured from
+ * tools/vera-harness/agent-run.js's rewriteProgram, which this is). No tools: the phone functions for the change are
+ * looked up first and put in the request. Checked as an edit is (checkPlainProgram, then a repair by edits). The cloud
+ * keeps GeneratePage's own whole rewrite; this is for the model on the phone, whose context that one does not fit.
+ */
+export async function rewriteProgram(source: string, change: string, prompt: string, host: AgentHost): Promise<SurfaceEdit> {
+  checkAgent(host)
+  let out = new SurfaceEdit()
+  out.plain = true
+  let started = Date.now()
+  if (host.askCode === null || host.language.length === 0) {
+    out.failed = 'no model to write the program again with'
+    return out
+  }
+  let found = await host.lookup(change)
+  checkAgent(host)
+  let asked = 'The program:\n' + source + '\n\nIt was made for: ' + prompt + '\n\nThe change asked for now: ' + change +
+    (found.length > 0 ? '\n\nPhone functions found (the only targets the program may call besides those it calls):\n' + found : '') +
+    '\n\n' + REWRITE_RULES
+  for (let attempt = 0; attempt < 2 && out.source.length === 0; attempt++) {
+    checkAgent(host)
+    out.attempts = attempt + 1
+    host.status('Writing the program again with the change...')
+    let reply = await host.askCode!(host.language, asked, CHANGE_TOKENS, attempt > 0)
+    checkAgent(host)
+    if (reply === null || reply.trim().length === 0) { out.failed = 'no answer for the change'; continue }
+    let current = sourceIn(reply)
+    let problem = checkPlainProgram(current)
+    if (problem.length > 0 && !host.cancelled()) {
+      host.status('Fixing what broke...')
+      let repaired = await repairProgram(current, problem, prompt + '\n\nThe change: ' + change, host.language, host.askCode!,
+        checkPlainProgram, agentCancellation(host))
+      checkAgent(host)
+      out.rounds += repaired.rounds
+      if (repaired.source.length > 0) {
+        current = repaired.source
+        problem = ''
+      } else {
+        problem = repaired.failed
+      }
+    }
+    if (problem.length > 0) { out.failed = problem.split('\n')[0]; continue }
+    out.source = current
+    out.vbc2 = compileVeraSource(current).vbc2
     out.failed = ''
   }
   out.ms = Date.now() - started

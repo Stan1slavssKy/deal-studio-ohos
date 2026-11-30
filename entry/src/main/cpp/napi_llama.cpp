@@ -23,6 +23,7 @@
 #ifndef LLAMA_STUB
 #include "llama.h"
 #include "common.h"
+#include "llama_chat.h"
 #endif
 
 static std::atomic<bool> g_stop_flag{false};
@@ -559,6 +560,221 @@ static napi_value LlamaScanCorpus(napi_env env, napi_callback_info info) {
     return out_array;
 }
 
+// The on-device chat model (LocalModel.ets): a third model and context, of its own, kept for the process once loaded.
+// Every call runs on a worker thread under g_chat_mutex, so a load, a request and a free never overlap and requests
+// queue behind one another; the reply's pieces go back to ArkTS through a thread-safe function as they come.
+// llama_chat.h is the generation itself, and is what tools/llama-chat-test runs on the host.
+#ifndef LLAMA_STUB
+static std::mutex g_chat_mutex;
+static ChatSession g_chat;
+static std::atomic<bool> g_chat_stop{false};
+#endif
+
+static std::string arg_string(napi_env env, napi_value value) {
+    size_t len = 0;
+    napi_get_value_string_utf8(env, value, nullptr, 0, &len);
+    std::string out(len, '\0');
+    napi_get_value_string_utf8(env, value, out.data(), len + 1, &len);
+    return out;
+}
+
+static napi_value parse_json(napi_env env, const std::string& text) {
+    napi_value global, json_obj, parse_fn, str, out;
+    napi_get_global(env, &global);
+    napi_get_named_property(env, global, "JSON", &json_obj);
+    napi_get_named_property(env, json_obj, "parse", &parse_fn);
+    napi_create_string_utf8(env, text.c_str(), text.size(), &str);
+    if (napi_call_function(env, json_obj, parse_fn, 1, &str, &out) != napi_ok) {
+        bool pending = false;
+        napi_is_exception_pending(env, &pending);
+        if (pending) { napi_value e; napi_get_and_clear_last_exception(env, &e); }
+        napi_create_object(env, &out);
+    }
+    return out;
+}
+
+struct ChatInitWork {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::string model_path;
+    int n_ctx = 16384;
+    int n_threads = 4;
+    bool ok = false;
+};
+
+// llamaChatInit(configJson: string): Promise<boolean> -- config: { model_path, n_ctx, n_threads }. Loads again only when
+// the path, context or threads differ from what is loaded.
+static napi_value LlamaChatInit(napi_env env, napi_callback_info info) {
+    napi_value promise;
+    auto* job = new ChatInitWork();
+    napi_create_promise(env, &job->deferred, &promise);
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+#ifndef LLAMA_STUB
+    if (argc >= 1) {
+        napi_value config = parse_json(env, arg_string(env, args[0]));
+        job->model_path = json_string(env, config, "model_path");
+        job->n_ctx = json_int(env, config, "n_ctx", 16384);
+        job->n_threads = json_int(env, config, "n_threads", 4);
+    }
+#endif
+    napi_value name;
+    napi_create_string_utf8(env, "llamaChatInit", NAPI_AUTO_LENGTH, &name);
+    napi_create_async_work(env, nullptr, name,
+        [](napi_env, void* data) {
+#ifndef LLAMA_STUB
+            auto* j = static_cast<ChatInitWork*>(data);
+            static std::string loaded_key;
+            std::string key = j->model_path + "|" + std::to_string(j->n_ctx) + "|" + std::to_string(j->n_threads);
+            std::lock_guard<std::mutex> lock(g_chat_mutex);
+            if (g_chat.loaded() && loaded_key == key) { j->ok = true; return; }
+            j->ok = !j->model_path.empty() && g_chat.load(j->model_path, j->n_ctx, j->n_threads);
+            loaded_key = j->ok ? key : "";
+#endif
+        },
+        [](napi_env env, napi_status, void* data) {
+            auto* j = static_cast<ChatInitWork*>(data);
+            napi_value ok;
+            napi_get_boolean(env, j->ok, &ok);
+            napi_resolve_deferred(env, j->deferred, ok);
+            napi_delete_async_work(env, j->work);
+            delete j;
+        },
+        job, &job->work);
+    napi_queue_async_work(env, job->work);
+    return promise;
+}
+
+struct ChatRunWork {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    napi_threadsafe_function on_piece = nullptr;
+#ifndef LLAMA_STUB
+    ChatParams params;
+    ChatResult result;
+#endif
+};
+
+static void deliver_piece(napi_env env, napi_value callback, void*, void* data) {
+    auto* piece = static_cast<std::string*>(data);
+    if (env != nullptr && callback != nullptr) {
+        napi_value str, undef, ignored;
+        napi_create_string_utf8(env, piece->c_str(), piece->size(), &str);
+        napi_get_undefined(env, &undef);
+        napi_call_function(env, undef, callback, 1, &str, &ignored);
+        bool pending = false;
+        napi_is_exception_pending(env, &pending);
+        if (pending) { napi_value e; napi_get_and_clear_last_exception(env, &e); }
+    }
+    delete piece;
+}
+
+static void set_number(napi_env env, napi_value obj, const char* key, double v) {
+    napi_value n;
+    napi_create_double(env, v, &n);
+    napi_set_named_property(env, obj, key, n);
+}
+
+static void set_string(napi_env env, napi_value obj, const char* key, const std::string& v) {
+    napi_value s;
+    napi_create_string_utf8(env, v.c_str(), v.size(), &s);
+    napi_set_named_property(env, obj, key, s);
+}
+
+// llamaChatRun(paramsJson: string, onPiece: (piece: string) => void): Promise<{text, finish, error, inputTokens,
+// cachedTokens, outputTokens, prefillMs, decodeMs}> -- params: { prompt (already in the chat template), max_tokens,
+// temperature, top_p, seed }. The text in the result is the whole reply; the pieces are only for showing progress,
+// and one may arrive after the promise has settled.
+static napi_value LlamaChatRun(napi_env env, napi_callback_info info) {
+    napi_value promise;
+    auto* job = new ChatRunWork();
+    napi_create_promise(env, &job->deferred, &promise);
+    size_t argc = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+#ifndef LLAMA_STUB
+    if (argc >= 1) {
+        napi_value params = parse_json(env, arg_string(env, args[0]));
+        job->params.prompt = json_string(env, params, "prompt");
+        job->params.max_tokens = json_int(env, params, "max_tokens", 2048);
+        job->params.temperature = static_cast<float>(json_double(env, params, "temperature", 0.2));
+        job->params.top_p = static_cast<float>(json_double(env, params, "top_p", 0.95));
+        job->params.seed = static_cast<uint32_t>(json_int(env, params, "seed", 42));
+    }
+#endif
+    napi_value name;
+    napi_create_string_utf8(env, "llamaChatRun", NAPI_AUTO_LENGTH, &name);
+    napi_valuetype cb_type = napi_undefined;
+    if (argc >= 2) { napi_typeof(env, args[1], &cb_type); }
+    if (cb_type == napi_function) {
+        napi_create_threadsafe_function(env, args[1], nullptr, name, 0, 1, nullptr, nullptr, nullptr, deliver_piece,
+                                        &job->on_piece);
+    }
+    napi_create_async_work(env, nullptr, name,
+        [](napi_env, void* data) {
+#ifndef LLAMA_STUB
+            auto* j = static_cast<ChatRunWork*>(data);
+            std::lock_guard<std::mutex> lock(g_chat_mutex);
+            g_chat_stop.store(false);
+            napi_threadsafe_function tsfn = j->on_piece;
+            j->result = g_chat.run(j->params, [tsfn](const std::string& piece) {
+                if (tsfn != nullptr) { napi_call_threadsafe_function(tsfn, new std::string(piece), napi_tsfn_nonblocking); }
+            }, g_chat_stop);
+#endif
+        },
+        [](napi_env env, napi_status, void* data) {
+            auto* j = static_cast<ChatRunWork*>(data);
+            napi_value out;
+            napi_create_object(env, &out);
+#ifndef LLAMA_STUB
+            const ChatResult& r = j->result;
+            set_string(env, out, "text", r.text);
+            set_string(env, out, "finish", r.finish);
+            set_string(env, out, "error", r.error);
+            set_number(env, out, "inputTokens", r.input_tokens);
+            set_number(env, out, "cachedTokens", r.cached_tokens);
+            set_number(env, out, "outputTokens", r.output_tokens);
+            set_number(env, out, "prefillMs", r.prefill_ms);
+            set_number(env, out, "decodeMs", r.decode_ms);
+#else
+            set_string(env, out, "text", "");
+            set_string(env, out, "finish", "error");
+            set_string(env, out, "error", "this build has no llama.cpp");
+#endif
+            if (j->on_piece != nullptr) { napi_release_threadsafe_function(j->on_piece, napi_tsfn_release); }
+            napi_resolve_deferred(env, j->deferred, out);
+            napi_delete_async_work(env, j->work);
+            delete j;
+        },
+        job, &job->work);
+    napi_queue_async_work(env, job->work);
+    return promise;
+}
+
+// llamaChatStop(): void -- ends the reply being written (its finish is "cancelled"); a request still waiting is not
+// touched, LocalModel.ets drops those itself.
+static napi_value LlamaChatStop(napi_env env, napi_callback_info info) {
+#ifndef LLAMA_STUB
+    g_chat_stop.store(true);
+#endif
+    napi_value undef;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+// llamaChatFree(): void -- waits for the request in progress.
+static napi_value LlamaChatFree(napi_env env, napi_callback_info info) {
+#ifndef LLAMA_STUB
+    g_chat_stop.store(true);
+    std::lock_guard<std::mutex> lock(g_chat_mutex);
+    g_chat.unload();
+#endif
+    napi_value undef;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
 // llamaStop(): void
 static napi_value LlamaStop(napi_env env, napi_callback_info info) {
     g_stop_flag.store(true);
@@ -608,6 +824,10 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"llamaEmbedFree", nullptr, LlamaEmbedFree, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"llamaScanCorpus", nullptr, LlamaScanCorpus, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"llamaBuildInfo", nullptr, LlamaBuildInfo, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"llamaChatInit", nullptr, LlamaChatInit, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"llamaChatRun", nullptr, LlamaChatRun, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"llamaChatStop", nullptr, LlamaChatStop, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"llamaChatFree", nullptr, LlamaChatFree, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;

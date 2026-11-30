@@ -22,6 +22,7 @@
 import { http } from '@kit.NetworkKit'
 import { hilog } from '@kit.PerformanceAnalysisKit'
 import { settings } from './SettingsStore'
+import { localChatBody } from './LocalModel'
 import { webSearchHits, SearchHit, SearchHits } from './VeraWebSearch'
 
 const DOMAIN = 0x0000
@@ -168,18 +169,24 @@ async function askModel(system: string, user: string): Promise<string | null> {
     payload['thinking'] = thinking
     payload['temperature'] = 0
     payload['max_tokens'] = 200
-    let headers: Record<string, string> = {}
-    headers['Content-Type'] = 'application/json'
-    headers['Authorization'] = 'Bearer ' + settings.getApiKey()
-    let response = await client.request(settings.getBaseUrl() + '/chat/completions', {
-      method: http.RequestMethod.POST,
-      header: headers,
-      extraData: JSON.stringify(payload),
-      connectTimeout: 5000,
-      readTimeout: 15000
-    })
-    if ((response.responseCode as number) !== 200) { return null }
-    let parsed = JSON.parse(response.result as string) as Record<string, Object>
+    let resultText = ''
+    if (settings.useLocalModel()) {
+      resultText = await localChatBody(payload)
+    } else {
+      let headers: Record<string, string> = {}
+      headers['Content-Type'] = 'application/json'
+      headers['Authorization'] = 'Bearer ' + settings.getApiKey()
+      let response = await client.request(settings.getBaseUrl() + '/chat/completions', {
+        method: http.RequestMethod.POST,
+        header: headers,
+        extraData: JSON.stringify(payload),
+        connectTimeout: 5000,
+        readTimeout: 15000
+      })
+      if ((response.responseCode as number) !== 200) { return null }
+      resultText = response.result as string
+    }
+    let parsed = JSON.parse(resultText) as Record<string, Object>
     let choices = parsed['choices'] as Object[]
     let message = (choices[0] as Record<string, Object>)['message'] as Record<string, Object>
     let content = message['content']

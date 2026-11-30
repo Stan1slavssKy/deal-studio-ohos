@@ -129,6 +129,20 @@ the composer's selector calls through the in-process proxy (`JevProxy.ets`) so
 they are answered by the configured cloud model instead of TypeSafe, reusing the
 same `apiBase` / `apiModel` / `cloudKey`.
 
+`--ps localModel 1` answers every one of those requests on the phone instead (`--ps localModel 0` goes back; also
+the gear > **On-device model**): vera-tuning's fine-tuned Qwen3.5-0.8B (release
+`vera-qwen3.5-0.8b-epoch2`, 529 MB, downloaded once into `{filesDir}/models` and checked against its SHA-256;
+`LOCAL_MODEL` in `LocalModel.ets`, beside the earlier Qwen2.5-Coder-0.5B), run by llama.cpp on the CPU. Three in four
+of Qwen3.5's layers are recurrent, so a shared prompt beginning is kept only up to a checkpoint of their state, taken
+every 512 tokens (`llama_chat.h`, at most 12 of ~19 MB). The plan of needs stays with the cloud model. The pipeline does not change, only the transport: `LocalModel.ets` takes the
+chat-completions payload DeepSeekEngine, VeraChat, VeraAsk and VeraLive already build, renders it in the model's chat
+template (`QwenTemplate.ets`: Qwen2.5's and Qwen3.5's) and hands back SSE lines or a response body. A new screen still needs the cloud key for its plan;
+JevProxy still asks the cloud (it reads logprobs), Jev and Exa are not model calls. `VERA-LOCAL` in hilog. Checks:
+`tools/vera-harness/qwen-template-check.js` (with `VERA_TUNING_DIR=~/work/vera/vera-tuning` it renders the held-out
+splits through transformers too and needs the same bytes), `local-model-check.js`, and the native side on the host
+against a real GGUF: `cmake -S tools/llama-chat-test -B /tmp/llama-chat-test-build && cmake --build
+/tmp/llama-chat-test-build -j && /tmp/llama-chat-test-build/llama_chat_test MODEL.gguf`.
+
 The same goes for `vera-server`, if the Server generation mode is wanted:
 `--ps veraServer http://host:port`. None of these has a default, and none
 belongs in the source.

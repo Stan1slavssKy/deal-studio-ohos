@@ -13,6 +13,7 @@
 
 import { http } from '@kit.NetworkKit'
 import { settings } from './SettingsStore'
+import { localChatBody } from './LocalModel'
 
 /** The program's address for this function; the compiler lets the `Vera.` prefix through without the SDK index. */
 export const ASK_TARGET: string = 'Vera.Ask.text'
@@ -83,18 +84,24 @@ async function askModel(prompt: string, maxWords: number): Promise<string | null
       thinking['type'] = 'disabled'
       payload['thinking'] = thinking
     }
-    let headers: Record<string, string> = {}
-    headers['Content-Type'] = 'application/json'
-    headers['Authorization'] = 'Bearer ' + settings.getApiKey()
-    let response = await client.request(settings.getBaseUrl() + '/chat/completions', {
-      method: http.RequestMethod.POST,
-      header: headers,
-      extraData: JSON.stringify(payload),
-      connectTimeout: 5000,
-      readTimeout: 30000
-    })
-    if ((response.responseCode as number) !== 200) { return null }
-    let parsed = JSON.parse(response.result as string) as Record<string, Object>
+    let resultText = ''
+    if (settings.useLocalModel()) {
+      resultText = await localChatBody(payload)
+    } else {
+      let headers: Record<string, string> = {}
+      headers['Content-Type'] = 'application/json'
+      headers['Authorization'] = 'Bearer ' + settings.getApiKey()
+      let response = await client.request(settings.getBaseUrl() + '/chat/completions', {
+        method: http.RequestMethod.POST,
+        header: headers,
+        extraData: JSON.stringify(payload),
+        connectTimeout: 5000,
+        readTimeout: 30000
+      })
+      if ((response.responseCode as number) !== 200) { return null }
+      resultText = response.result as string
+    }
+    let parsed = JSON.parse(resultText) as Record<string, Object>
     let choices = parsed['choices'] as Object[]
     let message = (choices[0] as Record<string, Object>)['message'] as Record<string, Object>
     let content = message['content']

@@ -26,6 +26,7 @@ import { deepseek, extractVeraSource, DEEPSEEK_GENERATION_MAX_TOKENS, toolSchema
 import { WidgetPreviewTracker } from './VeraWidgetPreview'
 import { TurnTiming, logTurn, logStep, trace, traceTurn, traceCompile } from './VeraTiming'
 import { settings } from './SettingsStore'
+import { localChatStream } from './LocalModel'
 import { searchToolSchema, webSearch, SEARCH_TOOL_NAME, SEARCH_CHARS } from './VeraWebSearch'
 import { WidgetBuildContext, widgetContextPrompt } from './VeraWidgetContext'
 import { AttemptStat, ReplyStats, failureVerdict } from './VeraChatStats'
@@ -421,8 +422,7 @@ export async function chatReply(history: ChatTurn[], onText: (soFar: string) => 
     onVerifiedSearch: (text: string) => void = (_text: string): void => {},
     cancellation?: OperationCancellation): Promise<string> {
   throwIfCancelled(cancellation)
-  let key = settings.getApiKey()
-  if (key.length === 0) {
+  if (!settings.hasApiKey()) {
     throw new Error('No cloud API key. Send one with: aa start -a EntryAbility -b com.vera.probe.dyn --ps deepseekKey <key> (or --ps cloudKey <key>)')
   }
   let canSearch = settings.hasExaKey()
@@ -597,6 +597,23 @@ async function streamStep(messages: Record<string, Object>[], tools: Record<stri
 
   let step = new ChatStep()
   let pending: Map<number, PendingCall> = new Map<number, PendingCall>()
+  if (settings.useLocalModel()) {
+    // Answered on the phone (LocalModel.ets), its SSE lines read as the cloud's are.
+    step.timing.bodyChars = JSON.stringify(payload).length
+    step.timing.sentAt = Date.now()
+    try {
+      await localChatStream(payload, (line: string): void => {
+        if (readLine(line, step, pending)) { onText(step.content) }
+      }, cancellation)
+    } catch (e) {
+      throwIfCancelled(cancellation)
+      throw new Error('Chat request failed: ' + (e as Error).message)
+    }
+    pending.forEach((c: PendingCall) => { step.calls.push(c) })
+    step.timing.endAt = Date.now()
+    step.timing.toolCalls = step.calls.length
+    return step
+  }
   let buffer = ''
   let body = ''
   let client = http.createHttp()

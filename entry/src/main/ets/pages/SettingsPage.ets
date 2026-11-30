@@ -3,15 +3,19 @@ import { LlamaEngine } from '../vera/LlamaEngine'
 import { localJev } from '../vera/LocalJev'
 import { resetLogprobsProbe } from '../vera/JevProxy'
 import { modelSupportNote } from '../vera/VeraEmbeddings'
+import { localModelPresent, localModelStatus, downloadLocalModel, localModelSize, LOCAL_MODEL } from '../vera/LocalModel'
 import { startUsbNet, stopUsbNet, readUsbNetStatus, usbNetIsOn } from '../vera/UsbNet'
 import { AppRouteParams } from '../vera/AppNavigation'
 import { app, TonalButton, QuietButton } from '../components/AppStyle'
 
 /**
  * The connection, from any screen's gear (SettingsEntry.ets): how apps are generated, the cloud model, the selector and the
- * USB network. Everything here is kept in SettingsStore or asked of the system, so a screen under it reads it again when it
+ * USB network, and whether the model on the phone answers in place of the cloud. Everything here is kept in SettingsStore or asked of the system, so a screen under it reads it again when it
  * is shown; nothing is handed back.
  */
+const SWITCH_USB: string = 'usb'
+const SWITCH_LOCAL: string = 'local'
+
 @Component
 export struct SettingsPage {
   params: AppRouteParams = new AppRouteParams()
@@ -22,6 +26,8 @@ export struct SettingsPage {
   @State selector: string = SELECTOR_TYPESAFE
   @State localSelectorNote: string = ''
   @State usbNetStatus: string = 'off'
+  @State localOn: boolean = false
+  @State localStatus: string = ''
   private filesDir: string = ''
   private usbNetTimer: number = -1
 
@@ -41,6 +47,8 @@ export struct SettingsPage {
     this.selector = settings.getSelectorMode()
     this.localSelectorNote = settings.useLocalSelector() ? 'Local experimental: ' + localJev.statusNote() : ''
     this.usbNetStatus = readUsbNetStatus(this.filesDir)
+    this.localOn = settings.useLocalModel()
+    this.localStatus = localModelStatus()
   }
 
   /** The VPN's state is read once a second while the page is in view: it changes in another process. */
@@ -50,6 +58,7 @@ export struct SettingsPage {
     this.usbNetTimer = setInterval(() => {
       this.usbNetStatus = readUsbNetStatus(this.filesDir)
       this.localSelectorNote = settings.useLocalSelector() ? 'Local experimental: ' + localJev.statusNote() : ''
+      this.localStatus = localModelStatus()
     }, 1000)
   }
 
@@ -88,9 +97,30 @@ export struct SettingsPage {
       return settings.hasSelectorKey() ? 'TypeSafe API · key configured' : 'Missing TypeSafe key (--ps typesafeKey <key>)'
     }
     if (mode === SELECTOR_LLM) {
-      return settings.hasApiKey() ? 'Cloud model · ' + this.model : 'Missing cloud key (--ps cloudKey <key>)'
+      return settings.getApiKey().length > 0 ? 'Cloud model · ' + settings.getCloudModel() : 'Missing cloud key (--ps cloudKey <key>)'
     }
     return 'Embedded model · ' + (this.localSelectorNote.length > 0 ? this.localSelectorNote : localJev.statusNote())
+  }
+
+  /** On: every model request is answered on the phone; the first time, the model is downloaded. */
+  private toggleLocalModel(): void {
+    settings.setLocalModel(!this.localOn)
+    this.reload()
+    if (this.localOn && !localModelPresent()) {
+      let context = this.getUIContext().getHostContext()
+      if (context !== undefined) {
+        downloadLocalModel(context, (status: string): void => { this.localStatus = status })
+      }
+    }
+  }
+
+  private localLine(): string {
+    let present = localModelPresent()
+    if (!this.localOn) {
+      return LOCAL_MODEL.label + ' in place of the cloud' + (present ? '' : ' · ' + localModelSize() + ' download')
+    }
+    if (!present) { return this.localStatus.length > 0 ? this.localStatus : 'Not downloaded yet' }
+    return this.localStatus.length > 0 ? this.localStatus : 'Every model request is answered on the phone'
   }
 
   private async toggleUsbNet(): Promise<void> {
@@ -113,6 +143,7 @@ export struct SettingsPage {
 
   private modeDetail(mode: string): string {
     if (mode === MODE_DEEPSEEK) {
+      if (this.localOn) { return this.model + ' · on the phone' }
       return this.model + (settings.hasApiKey() ? ' · key ' + settings.maskedKey() : ' · no key')
     }
     if (mode === MODE_SERVER) { return settings.hasServerUrl() ? settings.getServerUrl() : 'no address' }
@@ -187,12 +218,16 @@ export struct SettingsPage {
           Text('Used for generation and structural edits. Saved across restarts. No automatic selector fallback.')
             .fontSize(12).fontColor(app.inkMuted).width('100%')
           if (this.selector === SELECTOR_LOCAL) {
-            Text('Experimental and uncalibrated. Planning and code generation still use the cloud.')
+            Text('Experimental and uncalibrated. ' + (this.localOn ? 'Planning still uses the cloud.' : 'Planning and code generation still use the cloud.'))
               .fontSize(12).fontColor(app.warningInk).width('100%')
           }
           this.section('Connection')
           Column({ space: 14 }) {
-            this.usbSwitchRow()
+            if (this.mode === MODE_DEEPSEEK) {
+              this.switchRow(SWITCH_LOCAL)
+              Divider().color(app.secondaryFill)
+            }
+            this.switchRow(SWITCH_USB)
           }
           .width('100%')
           .padding(14)
@@ -264,23 +299,37 @@ export struct SettingsPage {
     .onClick(() => { this.pickSelector(mode) })
   }
 
+  private switchOn(which: string): boolean {
+    return which === SWITCH_LOCAL ? this.localOn : usbNetIsOn(this.usbNetStatus)
+  }
+
+  private flip(which: string): void {
+    if (which === SWITCH_LOCAL) { this.toggleLocalModel() } else { this.toggleUsbNet() }
+  }
+
+  private switchTitle(which: string): string { return which === SWITCH_LOCAL ? 'On-device model' : 'USB network' }
+
+  private switchLine(which: string): string {
+    return which === SWITCH_LOCAL ? this.localLine() : this.usbNetLine()
+  }
+
   /**
    * One switch. It is named, not given its state: a builder's arguments are copied when it is built, so a state passed in
    * would leave the switch where it was drawn first; read here, it follows the state.
    */
   @Builder
-  usbSwitchRow() {
+  switchRow(which: string) {
     Row({ space: 12 }) {
       Column({ space: 2 }) {
-        Text('USB network').fontSize(16).fontColor(app.inkStrong)
-        Text(this.usbNetLine()).fontSize(12).fontColor(app.inkMuted)
+        Text(this.switchTitle(which)).fontSize(16).fontColor(app.inkStrong)
+        Text(this.switchLine(which)).fontSize(12).fontColor(app.inkMuted)
       }
       .alignItems(HorizontalAlign.Start)
       .layoutWeight(1)
-      Toggle({ type: ToggleType.Switch, isOn: usbNetIsOn(this.usbNetStatus) })
+      Toggle({ type: ToggleType.Switch, isOn: this.switchOn(which) })
         .hitTestBehavior(HitTestMode.None)
     }
     .width('100%')
-    .onClick(() => { this.toggleUsbNet() })
+    .onClick(() => { this.flip(which) })
   }
 }

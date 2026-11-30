@@ -84,6 +84,12 @@ export function writeText(path: string, content: string): void {
   }
 }
 
+/**
+ * The fine-tuned model that answers the cloud's requests on the phone when useLocalModel() is on (LocalModel.ets).
+ * Its name stands in for the cloud model's wherever one is shown or recorded.
+ */
+export const LOCAL_MODEL_NAME: string = 'vera-qwen3.5-0.8b-epoch2'  // LocalModel.LOCAL_MODEL.name
+
 /** How a new app is generated: a cloud model, vera-server, or the model on the phone. */
 export const MODE_DEEPSEEK: string = 'deepseek'
 export const MODE_SERVER: string = 'server'
@@ -140,6 +146,12 @@ export class SettingsStore {
   private jevProxy: string = ''
   // Explicit demo choice; legacy jevProxy is retained for launch-parameter compatibility.
   private selectorMode: string = SELECTOR_TYPESAFE
+  /**
+   * Whether every chat-completions request (Generate with its agent and side calls, Chat, Vera.Ask, Vera.Live) is
+   * answered by the fine-tuned model on the phone (LocalModel.ets) instead of the cloud. '1' on, '' off; supplied as
+   * `--ps localModel 1` / `--ps localModel 0`, or the switch in Settings. The cloud key is not needed while it is on.
+   */
+  private localModel: string = ''
   /** MODE_DEEPSEEK, MODE_SERVER or MODE_LOCAL; chosen on the Settings page and kept. */
   private mode: string = MODE_DEEPSEEK
   private loaded: boolean = false
@@ -173,6 +185,7 @@ export class SettingsStore {
         let selector = (obj['selectorMode'] as string) || ''
         this.selectorMode = selector === SELECTOR_LOCAL || selector === SELECTOR_LLM || selector === SELECTOR_TYPESAFE ?
           selector : (this.jevProxy.length > 0 ? SELECTOR_LLM : SELECTOR_TYPESAFE)
+        this.localModel = (obj['localModel'] as string) || ''
         let mode = (obj['mode'] as string) || ''
         this.mode = mode === MODE_SERVER || mode === MODE_LOCAL ? mode : MODE_DEEPSEEK
       } catch (_e) {}
@@ -192,6 +205,7 @@ export class SettingsStore {
     obj['reasoningEffort'] = this.reasoningEffort
     obj['jevProxy'] = this.jevProxy
     obj['selectorMode'] = this.selectorMode
+    obj['localModel'] = this.localModel
     obj['mode'] = this.mode
     try { writeText(this.path(), JSON.stringify(obj)) } catch (_e) {}
   }
@@ -201,7 +215,20 @@ export class SettingsStore {
     return this.apiKey
   }
 
-  hasApiKey(): boolean { return this.getApiKey().length > 0 }
+  /** Whether a model can be asked: the cloud's key, or the model on the phone, which needs none. */
+  hasApiKey(): boolean { return this.useLocalModel() || this.getApiKey().length > 0 }
+
+  /** Every model request goes to the fine-tuned model on the phone (LocalModel.ets), none to the cloud. */
+  useLocalModel(): boolean {
+    if (!this.loaded) { this.load() }
+    return this.localModel === '1'
+  }
+
+  setLocalModel(on: boolean): void {
+    if (!this.loaded) { this.load() }
+    this.localModel = on ? '1' : ''
+    this.save()
+  }
 
   getMode(): string {
     if (!this.loaded) { this.load() }
@@ -238,7 +265,8 @@ export class SettingsStore {
   /** Availability of the explicitly chosen provider, never another provider's key. */
   hasSelector(): boolean {
     if (this.useLocalSelector()) { return localJev.isReady() }
-    if (this.useJevProxy()) { return this.hasApiKey() }
+    // The cloud's own key: the model on the phone needs none, but it does not stand in for this selector (JevProxy).
+    if (this.useJevProxy()) { return this.getApiKey().length > 0 }
     return this.hasSelectorKey()
   }
 
@@ -316,6 +344,13 @@ export class SettingsStore {
 
   getModel(): string {
     if (!this.loaded) { this.load() }
+    if (this.localModel === '1') { return LOCAL_MODEL_NAME }
+    return this.model.length > 0 ? this.model : DEFAULT_DEEPSEEK_MODEL
+  }
+
+  /** The cloud model as configured, whether or not the model on the phone stands in for it (JevProxy asks the cloud). */
+  getCloudModel(): string {
+    if (!this.loaded) { this.load() }
     return this.model.length > 0 ? this.model : DEFAULT_DEEPSEEK_MODEL
   }
 
@@ -341,6 +376,7 @@ export class SettingsStore {
    * always offered against the endpoint that actually fronts them.
    */
   isDashscopeProvider(): boolean {
+    if (this.useLocalModel()) { return false }
     return this.getBaseUrl().indexOf('aliyuncs.com') >= 0
   }
 
@@ -386,8 +422,14 @@ export class SettingsStore {
    * itself, with no extra launch parameter to forget.
    */
   isDeepSeek(): boolean {
+    if (this.useLocalModel()) { return false }
+    return this.cloudIsDeepSeek()
+  }
+
+  /** isDeepSeek() for the configured cloud model, whether or not the model on the phone stands in for it. */
+  cloudIsDeepSeek(): boolean {
     if (this.getBaseUrl().indexOf('deepseek.com') >= 0) { return true }
-    return this.getModel().toLowerCase().indexOf('deepseek') >= 0
+    return this.getCloudModel().toLowerCase().indexOf('deepseek') >= 0
   }
 
   /**
@@ -399,6 +441,7 @@ export class SettingsStore {
    * itself rather than as someone else.
    */
   providerLabel(): string {
+    if (this.useLocalModel()) { return 'On-device' }
     let url = this.getBaseUrl()
     if (url.indexOf('deepseek.com') >= 0) { return 'DeepSeek' }
     if (url.indexOf('dashscope.aliyuncs.com') >= 0 || url.indexOf('aliyuncs.com') >= 0) { return 'DashScope' }

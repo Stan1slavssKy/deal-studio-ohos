@@ -74,6 +74,12 @@ function askLocal(body) {
 }
 // -t: the temperature of the hole writers (catalogue holes and sections), for more than one sample of a request; the plan stays at 0.
 const holeTemperature = Number(option('-t', '0'))
+// --local URL: every hole writer's call (everything but the plan and the change proposals) asked of the on-device model
+// served by llama-server at URL (its /completion), as the phone asks it with --ps localModel 1 (LocalModel.ets): the
+// language cut from the system prompt (LocalPrompt.ets), the request in Qwen3.5's chat template (QwenTemplate.ets),
+// temperature 0.2 and top_p 0.95 unless -t is given, a new seed each call, a context of 16384 tokens.
+const localUrl = option('--local', '')
+const temperatureGiven = process.argv.includes('-t')
 // --lookups: the phone's function lookups, replayed (vera-tuning's tools/lookup-cache.js from the phone's trace "lookup" events).
 // A lookup the cache does not hold answers '' and is recorded as a miss in asks.jsonl, so a hole written without what the
 // phone would have shown is never trained on.
@@ -174,12 +180,41 @@ if (sharedPlanFile) loadVera('agent/AgentSurface').setSurfaceRouteEnabled(false)
 
 // One hole writer's call, recorded whole in log.asks in the order it was made, with the hole and fill events between them
 // (asks.jsonl): which reply was kept is read from those events afterwards (vera-tuning's export).
+const LOCAL_CONTEXT = 16384
+const localPrompt = localUrl ? loadVera('LocalPrompt') : null
+const qwen = localUrl ? loadVera('QwenTemplate') : null
+
+/** One request to the on-device model as the phone sends it; null when it does not fit its context, as the phone gives up. */
+async function localAsk(system, user, budget, meta) {
+  const cut = localPrompt.localSystem(system, user, [language])
+  const prompt = qwen.renderQwen35Prompt([{role: 'system', content: cut}, {role: 'user', content: user}], null)
+  const temperature = temperatureGiven ? holeTemperature : 0.2
+  Object.assign(meta, {model: 'local', localSystem: cut === system ? 'as sent' : cut.length < 200 ? cut : 'section rules (' + cut.length + ' chars)', temperature})
+  const tok = await fetch(localUrl + '/tokenize', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({content: prompt, add_special: false, parse_special: true})})
+  const n = ((await tok.json()).tokens || []).length
+  if (n > LOCAL_CONTEXT) {
+    Object.assign(meta, {finish: 'error', usage: {prompt_tokens: n, completion_tokens: 0},
+      localError: 'the request is ' + n + ' tokens, the model\'s context ' + LOCAL_CONTEXT})
+    return null
+  }
+  const res = await fetch(localUrl + '/completion', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({prompt, n_predict: Math.min(budget, LOCAL_CONTEXT - n), temperature, top_p: 0.95,
+      seed: Math.floor(Math.random() * 2147483647), cache_prompt: true, special: false})})
+  const body = await res.json()
+  if (!res.ok) throw Error('llama-server HTTP ' + res.status + ' ' + JSON.stringify(body).slice(0, 200))
+  const finish = body.stop_type === 'limit' ? 'length' : 'stop'
+  Object.assign(meta, {finish, usage: {prompt_tokens: body.tokens_evaluated, completion_tokens: body.tokens_predicted,
+    prompt_cache_hit_tokens: body.tokens_cached}, timings: body.timings})
+  return qwen.parseQwen35Reply(body.content, null).content
+}
+
 async function asked(log, task, system, user, budget, think) {
   const meta = {}
   const t = Date.now()
   const entry = {kind: 'ask', task, seq: log.seq++, temperature: holeTemperature, budget, think, system, user}
   try {
-    entry.reply = await deepseek(system, user, budget, false, think, holeTemperature, meta)
+    entry.reply = localUrl ? await localAsk(system, user, budget, meta) : await deepseek(system, user, budget, false, think, holeTemperature, meta)
     return entry.reply
   } catch (e) {
     entry.error = e.message

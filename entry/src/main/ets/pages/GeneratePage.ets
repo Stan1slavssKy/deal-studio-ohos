@@ -44,7 +44,7 @@ import { sdkEvalRequested, runSdkEval } from '../vera/VeraSdkEval'
 import { composeEnabled, ComposeResult } from '../vera/VeraCompose'
 import { AgentRequest, AgentResult } from '../vera/agent/VeraAgent'
 import { appAgentHost } from '../vera/agent/AgentAppHost'
-import { drawsSurface, editSurfaceProgram, editProgram, SurfaceEdit } from '../vera/agent/AgentSurfaceEdit'
+import { drawsSurface, editSurfaceProgram, editProgram, rewriteProgram, SurfaceEdit } from '../vera/agent/AgentSurfaceEdit'
 import { editSection, writtenSectionAt, refineEditEnabled, SectionEdit } from '../vera/agent/AgentSectionEdit'
 import { writeWidget, WidgetWrite, WIDGET_ASK } from '../vera/agent/AgentWidget'
 import { validateWidgetOffMain } from '../vera/agent/WidgetCheckTask'
@@ -2332,6 +2332,19 @@ export struct GeneratePage {
           cannot = made.cannot
         }
       }
+      // The model on the phone: the whole program written again as it was trained to, not the rewrite below, whose
+      // request (the whole skill) is past its context.
+      if (source.length === 0 && cannot.length === 0 && settings.useLocalModel() && !drawsSurface(base)) {
+        let again: SurfaceEdit = await this.metricWork(run, (): Promise<SurfaceEdit> => rewriteProgram(base, ask, this.requestHistory, host))
+        if (run !== this.runId || operation.isCancelled()) { return }
+        if (again.source.length > 0) {
+          source = again.source
+          vbc2 = again.vbc2
+          how = 'written again'
+        } else {
+          failed = (failed.length > 0 ? failed + '; ' : '') + 'written again: ' + again.failed
+        }
+      }
     } catch (e) {
       if (run !== this.runId || operation.isCancelled()) { return }
       throw (e as Error)
@@ -2349,6 +2362,15 @@ export struct GeneratePage {
       this.totalMs = Date.now() - this.genStartTime
       this.markMetricsPartial()
       this.status = cannot
+      this.finishMetrics(run)
+      return
+    }
+    if (source.length === 0 && settings.useLocalModel() && !drawsSurface(base)) {
+      // The model on the phone has written it again already (above): the app stays as it was, saying why.
+      this.generating = false
+      this.totalMs = Date.now() - this.genStartTime
+      this.markMetricsPartial()
+      this.status = 'Not changed: ' + failed
       this.finishMetrics(run)
       return
     }
