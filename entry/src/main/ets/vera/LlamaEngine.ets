@@ -14,6 +14,8 @@ import { resourceManager } from '@kit.LocalizationKit'
 import { fileIo as fs } from '@kit.CoreFileKit'
 import { util } from '@kit.ArkTS'
 import nativeLlama from 'libllama.so'
+import { generationMonitor, GenerationRequestLog, GenerationEnd, redactGenerationError } from './GenerationMonitor'
+import { settings } from './SettingsStore'
 
 export class LlamaConfig {
   modelPath: string = ''
@@ -99,6 +101,8 @@ export function nativeScanCorpus(query: number[], corpus: Float32Array, dimensio
 export class LlamaEngine {
   private initialized: boolean = false
   private generating: boolean = false
+  private model: string = ''
+  private activeLog: GenerationRequestLog | null = null
 
   isReady(): boolean { return this.initialized }
   isGenerating(): boolean { return this.generating }
@@ -110,6 +114,7 @@ export class LlamaEngine {
       configObj['n_ctx'] = config.nCtx
       configObj['n_threads'] = config.nThreads
       configObj['n_gpu_layers'] = config.nGpuLayers
+      this.model = config.modelPath.substring(config.modelPath.lastIndexOf('/') + 1)
       this.initialized = nativeLlama.llamaInit(JSON.stringify(configObj))
       return this.initialized
     } catch (e) {
@@ -120,10 +125,14 @@ export class LlamaEngine {
 
   generate(request: GenerateRequest, onToken: TokenCallback): GenerateResult {
     let gr = new GenerateResult()
-    if (!this.initialized) { return gr }
+    let prompt = this.buildPrompt(request)
+    let key = settings.getApiKey()
+    let log = generationMonitor.begin('local', request.repairByEdit ? 'program edit' : 'program rewrite',
+      this.model, '1', prompt, request.maxTokens, key)
+    if (!this.initialized) { log.fail('Local model not initialized'); return gr }
+    this.activeLog = log
     this.generating = true
     try {
-      let prompt = this.buildPrompt(request)
       let paramsObj: Record<string, Object> = {}
       paramsObj['prompt'] = prompt
       paramsObj['grammar'] = request.grammar
@@ -131,20 +140,32 @@ export class LlamaEngine {
       paramsObj['temperature'] = request.temperature
       paramsObj['top_p'] = request.topP
       paramsObj['seed'] = request.seed
-      let native: GenerateResult = nativeLlama.llamaGenerate(JSON.stringify(paramsObj), onToken) as GenerateResult
+      let native: GenerateResult = nativeLlama.llamaGenerate(JSON.stringify(paramsObj), (token: string): void => {
+        log.delta('content', token)
+        onToken(token)
+      }) as GenerateResult
       gr.text = native.text
       gr.inputTokens = native.inputTokens
       gr.outputTokens = native.outputTokens
+      let end = new GenerationEnd()
+      gr.finishReason = typeof native.finishReason === 'string' && native.finishReason.length > 0 ? native.finishReason : 'unknown'
+      end.finish = gr.finishReason
+      end.input_tokens = native.inputTokens
+      end.output_tokens = native.outputTokens
+      log.end(end)
       return gr
     } catch (e) {
-      console.error('LlamaEngine generate failed: ' + (e as Error).message)
+      log.fail('Local generation failed')
+      console.error('LlamaEngine generate failed: ' + redactGenerationError((e as Error).message || 'Local generation failed', key))
       return gr
     } finally {
+      if (this.activeLog === log) { this.activeLog = null }
       this.generating = false
     }
   }
 
   stop(): void {
+    this.activeLog?.cancel()
     if (this.generating) {
       try { nativeLlama.llamaStop() } catch (_e) {}
       this.generating = false

@@ -1,4 +1,6 @@
 import { copyText } from '../components/Clipboard'
+import { VeraSourceView } from '../components/VeraSourceView'
+import { syntaxBackground } from '../vera/VeraSyntax'
 import { common } from '@kit.AbilityKit'
 import { KeyboardAvoidMode, window } from '@kit.ArkUI'
 import { fileIo as fs } from '@kit.CoreFileKit'
@@ -66,6 +68,7 @@ import { ToolCall, ToolTotal, toolCalls, resetToolLog, toolTotals, toolMs } from
 import { ServiceNote, serviceNotes, resetServiceHealth, describeService, silent, serviceTrouble } from '../vera/ServiceHealth'
 import { Stage, addStage, appMs, yourMs, byWho, WHO_MODEL, WHO_JEV, WHO_SEARCH, WHO_PHONE, WHO_YOU } from '../vera/RunStages'
 import { SelectorCall, selectorCalls, selectorTotals, selectorStages, selectorLabel } from '../vera/SelectorMetrics'
+import { generationMonitor, GenerationRequestLog, GenerationEnd, redactGenerationText } from '../vera/GenerationMonitor'
 import { compositionFromJson, compositionToJson, editComposition, selectEdit, Composition, CompositionEdit, EditResult } from '../vera/VeraComposition'
 
 /** How the system prompt picks the std/ui components it describes: 'full', 'phrases' or 'prompt' (VeraUiSelect.ets). */
@@ -1472,16 +1475,18 @@ export struct GeneratePage {
     let metrics = new AttemptMetrics()
     metrics.attempt = 1
     this.beginMetricAttempt(run)
-    let client = http.createHttp()
+    let client: http.HttpRequest | null = null
     let clientDestroyed = false
     let destroyClient = (): void => {
       if (clientDestroyed) { return }
       clientDestroyed = true
-      client.destroy()
+      if (client !== null) { try { client.destroy() } catch (_e) {} }
     }
+    let monitor: GenerationRequestLog | null = null
+    let cancelRequest = (): void => { monitor?.cancel(); destroyClient() }
     this.activeServerAbortRun = run
-    this.activeServerAbort = destroyClient
-    let unsubscribe = operation.onCancel(destroyClient)
+    this.activeServerAbort = cancelRequest
+    let unsubscribe = operation.onCancel(cancelRequest)
     try {
       let genStart = Date.now()
       // Refinement: send the base version's source so the server can edit it
@@ -1499,6 +1504,20 @@ export struct GeneratePage {
       // One model request for the app: the server may call its model more than
       // once inside it, but this is the one round trip the phone made.
       this.countModelCall(run)
+      let messages: Record<string, Object>[] = []
+      if (this.previousSource.length > 0) {
+        let previous: Record<string, Object> = {}
+        previous['role'] = 'assistant'
+        previous['content'] = this.previousSource
+        messages.push(previous)
+      }
+      let message: Record<string, Object> = {}
+      message['role'] = 'user'
+      message['content'] = requested
+      messages.push(message)
+      monitor = generationMonitor.begin('server', 'program rewrite', '', run.toString(), JSON.stringify(messages))
+      if (operation.isCancelled()) { monitor.cancel(); return }
+      client = http.createHttp()
       let resp = await client.request(serverUrl() + '/compile', {
         method: http.RequestMethod.POST,
         header: { 'Content-Type': contentType },
@@ -1506,13 +1525,15 @@ export struct GeneratePage {
         connectTimeout: 10000,
         readTimeout: 180000
       })
-      if (run !== this.runId || this.cancelRequested) { return }
+      if (run !== this.runId || this.cancelRequested || operation.isCancelled()) { monitor.cancel(); return }
       metrics.genMs = Date.now() - genStart
 
       if (resp.responseCode === 200) {
         let body = resp.result as string
         let decoded = decodeServerResponse(body)
+        monitor.delta('content', decoded.source)
         if (decoded.source.trim().length === 0 || decoded.bytecode.trim().length === 0) {
+          monitor.fail('Server result has no source/bytecode pair')
           this.status = 'Server result has no source/bytecode pair; the previous successful result is unchanged'
           this.generating = false
           this.totalMs = Date.now() - this.genStartTime
@@ -1565,11 +1586,18 @@ export struct GeneratePage {
         } catch (_e) {
           this.compileErrors = 'Server error: HTTP ' + resp.responseCode + ' — ' + body.substring(0, 200)
         }
+        monitor.delta('content', this.generatedSource)
+        monitor.fail('Server HTTP ' + resp.responseCode.toString())
         this.status = 'Server generation failed'
       }
+      let end = new GenerationEnd()
+      end.finish = 'stop'
+      monitor.end(end)
     } catch (e) {
+      if (operation.isCancelled()) { monitor?.cancel() }
+      else { monitor?.fail('Server request or validation failed') }
       if (run !== this.runId || this.cancelRequested) { return }
-      this.compileErrors = 'Request failed: ' + (e as Error).message
+      this.compileErrors = 'Request failed: ' + redactGenerationText((e as Error).message || 'Server request failed')
       this.status = 'Server unreachable'
     } finally {
       // Do not clear a newer request's abort hook if Stop was followed quickly
@@ -4004,14 +4032,17 @@ host.worldGuide = this.worldGuide
           .alignSelf(ItemAlign.Start)
           .onClick(() => { copyText(this.getUIContext(), this.compiledSource) })
         Scroll() {
-          Text(this.compiledSource)
-            .fontSize(12).fontFamily('monospace').fontColor(app.inkStrong).padding(10)
+          Column() {
+            VeraSourceView({ source: this.compiledSource })
+          }
+          .alignItems(HorizontalAlign.Start)
+          .padding(10)
         }
         .scrollable(ScrollDirection.Horizontal)
         .scrollBar(BarState.Off)
         .align(Alignment.TopStart)
         .width('100%')
-        .backgroundColor(app.background)
+        .backgroundColor(syntaxBackground())
         .borderRadius(10)
       }
     }

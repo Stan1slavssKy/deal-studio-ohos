@@ -1,6 +1,8 @@
 import { KeyboardAvoidMode, SymbolGlyphModifier } from '@kit.ArkUI'
 import { common } from '@kit.AbilityKit'
 import { VeraPreview, VeraPreviewController } from '../components/VeraPreview'
+import { VeraSourceView } from '../components/VeraSourceView'
+import { syntaxBackground } from '../vera/VeraSyntax'
 import { loadRawfileText } from '../vera/LlamaEngine'
 import { logMark, logStep, initTrace } from '../vera/VeraTiming'
 import { settings } from '../vera/SettingsStore'
@@ -407,16 +409,12 @@ struct MessageBubble {
           .onClick(() => { this.showCode = !this.showCode })
           if (this.showCode) {
             Scroll() {
-              Text(this.msg.source)
-                .fontSize(11)
-                .fontFamily('monospace')
-                .fontColor(app.inkStrong)
-                .width('100%')
-                .copyOption(CopyOptions.LocalDevice)
+              VeraSourceView({ source: this.msg.source, textSize: 11, wrap: true, selectable: true })
             }
             .width('100%')
             .constraintSize({ maxHeight: 420 })
             .scrollBar(BarState.Auto)
+            .backgroundColor(syntaxBackground())
           }
         }
         .width('100%')
