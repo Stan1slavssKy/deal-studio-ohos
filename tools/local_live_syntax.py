@@ -11,7 +11,7 @@ _FENCE = re.compile(r" {0,3}(`{3,})([^`\n]*)\n?\Z")
 _MARK = re.compile(r'//|["\\]')
 _WRAPPER = re.compile(r"</?(think|tool_call)>")
 _ENVELOPE = re.compile(r'</?cannot(?:\s+need="[^"\n]*")?>')
-_PROGRAM_KINDS = frozenset(("program", "program rewrite", "program edit"))
+_PROGRAM_KINDS = frozenset(("program", "program rewrite", "program edit", "assembled source"))
 _RAW = re.compile(
     r'(?:import\s+\*\s+as\s+[A-Za-z_]\w*\s+from\s+"'
     r'|class\s+[A-Za-z_]\w*\s*(?:\{|\Z)'

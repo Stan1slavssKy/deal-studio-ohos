@@ -42,11 +42,34 @@ class SyntaxTests(unittest.TestCase):
             'async function load() { return 42; }',
             '// heading\n\nfunction view() { return null; }',
         ):
-            for kind in ("program rewrite", "program edit", "program"):
+            for kind in ("program rewrite", "program edit", "program", "assembled source"):
                 with self.subTest(source=source, kind=kind):
                     self.assertTrue(self.colored(source, kind))
         self.assertTrue(self.colored('let rows = [];', "section"))
         self.assertFalse(self.colored('let us make a screen', "section"))
+
+    def test_assembled_source_matches_program_in_both_themes_and_stream_cache(self) -> None:
+        raw = ('\x1b[31mimport * as ui from "std/ui"\x1b[0m\n'
+               '@jsonable\nclass State { count: number; }\n'
+               'function view(state: State): string {\n\treturn ui.Text("世界 é 𐐀");\n}\n')
+        source = sanitize(raw).expandtabs(4)
+        for dark in (False, True):
+            with self.subTest(dark=dark):
+                text = reply_text(source, "assembled source", dark)
+                self.assertEqual(text.plain, source)
+                self.assertEqual(text.spans, reply_text(source, "program", dark).spans)
+                self.assertEqual(code_regions(source, "assembled source"), [(0, len(source))])
+                self.assert_role(text, "ui", "namespace", dark)
+                self.assert_role(text, "State", "type", dark)
+                self.assert_role(text, "view", "function", dark)
+                self.assert_role(text, "世界", "string", dark)
+                cached = cached_reply_text(text, source + 'function next() { return true; }')
+                self.assertEqual(cached.plain, source + 'function next() { return true; }')
+                self.assertTrue(cached.spans)
+                self.assertTrue(all(span in self.lexical_spans(cached.plain, "program", dark) for span in cached.spans))
+        for kind in ("Assembled source", "assembled-source", "final source"):
+            self.assertFalse(reply_text(source, kind).spans)
+        self.assertFalse(reply_text('{"code":"function view() {}"}', "assembled source").spans)
 
     def test_partial_string_stream(self) -> None:
         source = 'function view() { return ui.Text("世界\\\"\n<view>\n```vera\nhello'

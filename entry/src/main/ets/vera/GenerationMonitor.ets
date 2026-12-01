@@ -48,25 +48,30 @@ function utf8Size(text: string): number {
   return bytes
 }
 
-function write(path: string, text: string, append: boolean): void {
-  let bytes = text.length > 0 ? new util.TextEncoder().encodeInto(text) : new Uint8Array(0)
+function write(path: string, text: string, append: boolean): string {
   let file: fs.File | null = null
   let initialSize = -1
+  let attemptedWrite = false
   try {
+    let bytes = text.length > 0 ? new util.TextEncoder().encodeInto(text) : new Uint8Array(0)
     file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY |
       (append ? fs.OpenMode.APPEND : fs.OpenMode.TRUNC))
     initialSize = append ? fs.statSync(file.fd).size : 0
     let offset = 0
     while (offset < bytes.byteLength) {
+      attemptedWrite = true
       let written = fs.writeSync(file.fd, bytes.buffer.slice(bytes.byteOffset + offset, bytes.byteOffset + bytes.byteLength))
       if (!Number.isInteger(written) || written <= 0 || written > bytes.byteLength - offset) {
         throw new Error('Incomplete generation log write')
       }
       offset += written
     }
-  } catch (e) {
-    if (file !== null && initialSize >= 0) { try { fs.truncateSync(file.fd, initialSize) } catch (_e) {} }
-    throw e as Error
+    return 'ok'
+  } catch (_e) {
+    if (file !== null && initialSize >= 0 && attemptedWrite) {
+      try { fs.truncateSync(file.fd, initialSize) } catch (_e) { return 'partial' }
+    }
+    return 'failed'
   } finally {
     if (file !== null) { try { fs.closeSync(file) } catch (_e) {} }
   }
@@ -74,8 +79,7 @@ function write(path: string, text: string, append: boolean): void {
 
 function atomicText(path: string, text: string): void {
   try {
-    write(path + '.tmp', text, false)
-    fs.renameSync(path + '.tmp', path)
+    if (write(path + '.tmp', text, false) === 'ok') { fs.renameSync(path + '.tmp', path) }
   } catch (_e) {}
 }
 
@@ -332,6 +336,7 @@ export class GenerationMonitor {
   private mode: string = 'deepseek'
   private active: Map<string, number> = new Map<string, number>()
   private blocked: Set<string> = new Set<string>()
+  private partial: Set<string> = new Set<string>()
 
   init(filesDir: string, mode: string): void {
     try {
@@ -353,23 +358,44 @@ export class GenerationMonitor {
     } catch (_e) {}
   }
 
+  publishSource(source: string, mode: string, credential: string = ''): void {
+    try {
+      if (source.length === 0 || (mode !== 'deepseek' && mode !== 'local' && mode !== 'server')) { return }
+      let log = this.begin(mode === 'deepseek' ? 'cloud' : mode, 'assembled source', '', '', '', undefined, credential, mode)
+      log.delta('content', source)
+      let result = new GenerationEnd()
+      result.finish = 'stop'
+      log.end(result)
+    } catch (_e) {}
+  }
+
   begin(source: string, kind: string, model: string, turn: string, prompt: string,
-      budget?: number, credential: string = ''): GenerationRequestLog {
-    let stem = this.mode === 'deepseek' ? 'cloud' : this.mode
+      budget?: number, credential: string = '', mode: string = this.mode): GenerationRequestLog {
+    if (mode !== 'deepseek' && mode !== 'local' && mode !== 'server') { mode = this.mode }
+    let stem = mode === 'deepseek' ? 'cloud' : mode
     let path = this.root.length > 0 ? this.root + '/' + stem + '-live.jsonl' : ''
     let id = SESSION + '-' + (++sequence).toString()
     let log = new GenerationRequestLog(this, path, id, credential)
     try {
       if (path.length > 0) {
         if ((this.active.get(path) || 0) === 0) {
-          try {
-            if (fs.statSync(path).size >= ROTATE_BYTES) { fs.renameSync(path, path + '.1') }
-          } catch (_e) {}
+          if (this.partial.has(path)) {
+            try {
+              fs.renameSync(path, path + '.1')
+              this.partial.delete(path)
+              this.blocked.delete(path)
+            } catch (_e) {}
+          } else {
+            this.blocked.delete(path)
+            try {
+              if (fs.statSync(path).size >= ROTATE_BYTES) { fs.renameSync(path, path + '.1') }
+            } catch (_e) {}
+          }
         }
         this.active.set(path, (this.active.get(path) || 0) + 1)
       }
       let safePrompt = redactGenerationText(prompt, credential)
-      if (path.length > 0) { atomicText(this.root + '/' + stem + '-prompt.txt', safePrompt) }
+      if (path.length > 0 && kind !== 'assembled source') { atomicText(this.root + '/' + stem + '-prompt.txt', safePrompt) }
       let event: Record<string, Object> = {}
       event['event'] = 'begin'
       event['id'] = id
@@ -388,7 +414,9 @@ export class GenerationMonitor {
 
   append(path: string, text: string): void {
     if (path.length === 0 || this.blocked.has(path)) { return }
-    try { write(path, text, true) } catch (_e) { this.blocked.add(path) }
+    let result = write(path, text, true)
+    if (result !== 'ok') { this.blocked.add(path) }
+    if (result === 'partial') { this.partial.add(path) }
   }
 
   release(path: string): void {

@@ -5,7 +5,7 @@
     "skip_roles": ["comment"],
     "space_roles": ["plain"],
     "space_set": "space",
-    "sets": {"primitives": ["number", "boolean", "string", "void"]},
+    "sets": {"primitives": ["number", "boolean", "string", "void"], "namespaces": ["ui", "math", "time", "strings", "sdk", "gfx", "scene"]},
     "collectors": [
       {"set": "classes", "when": [{"role": ["identifier"]}, {"offset": -1, "text": ["class"]}]},
       {"set": "namespaces", "when": [{"role": ["identifier"]}, {"offset": -1, "text": ["as"]}, {"offset": -2, "text": ["*"]}, {"offset": -3, "text": ["import"]}]},
@@ -63,6 +63,18 @@
     "primitives_package": "@primer/primitives",
     "primitives_version": "7.10.0",
     "primitives_path": "dist/json/colors/{light,dark}.json",
+    "license_notices": [
+      {
+        "source": "https://raw.githubusercontent.com/primer/github-vscode-theme/cd78e5e4e7bcf132a6f428ae0f32264bb1b729cf/LICENSE",
+        "license": "MIT",
+        "text": "MIT License\n\nCopyright (c) 2020 Primer\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+      },
+      {
+        "source": "https://unpkg.com/@primer/primitives@7.10.0/LICENSE",
+        "license": "MIT",
+        "text": "The MIT License (MIT)\n\nCopyright (c) 2018 GitHub Inc.\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+      }
+    ],
     "themes": {"light": "GitHub Light Default", "dark": "GitHub Dark Default"},
     "foreground": "fg.default",
     "background": "canvas.default",

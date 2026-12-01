@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import random
+import re
 import runpy
 import subprocess
 import sys
@@ -102,6 +103,14 @@ class SyntaxTests(unittest.TestCase):
                                   if original.role in FIXTURE["context_roles"]], case["tokens"])
         self.assertEqual(highlight_vera(""), [])
 
+    def test_implicit_namespaces_match_compiler(self) -> None:
+        spec = json.loads(SPEC_PATH.read_text(encoding="utf-8"))
+        compiler = (ROOT / "entry/src/main/ets/vera/VeraCompiler.ets").read_text(encoding="utf-8")
+        prelude = re.search(r"const PRELUDE_NAMES: string\[\] = \[([^\]]+)\]", compiler)
+        self.assertIsNotNone(prelude)
+        assert prelude is not None
+        self.assertEqual(spec["context"]["sets"]["namespaces"], re.findall(r"'([^']+)'", prelude[1]))
+
     def test_bold(self) -> None:
         spec = json.loads(SPEC_PATH.read_text(encoding="utf-8"))
         for role in list(SYNTAX_LIGHT) + ["unknown", ""]:
@@ -178,6 +187,23 @@ class SyntaxTests(unittest.TestCase):
             self.assertEqual(source["roles"][role]["dark"], dark)
             self.assertEqual(SYNTAX_LIGHT[role], light_color)
             self.assertEqual(SYNTAX_DARK[role], dark_color)
+
+    def test_upstream_license_notices(self) -> None:
+        spec = json.loads(SPEC_PATH.read_text(encoding="utf-8"))
+        expected = [
+            ("https://raw.githubusercontent.com/primer/github-vscode-theme/"
+             "cd78e5e4e7bcf132a6f428ae0f32264bb1b729cf/LICENSE",
+             "e2c871bb6effe9f6ec8d94d6596db33c4bfe4dd94969a6a9a2fb0473ebe6442e"),
+            ("https://unpkg.com/@primer/primitives@7.10.0/LICENSE",
+             "e63582a78dddebe610b6cb59f0e7f5f761c1bb6a1c9551443beddc64fe525c3a"),
+        ]
+        notices = spec["theme_source"]["license_notices"]
+        self.assertEqual(len(notices), len(expected))
+        for notice, (source, digest) in zip(notices, expected):
+            with self.subTest(source=source):
+                self.assertEqual(notice["source"], source)
+                self.assertEqual(notice["license"], "MIT")
+                self.assertEqual(hashlib.sha256(notice["text"].encode("utf-8")).hexdigest(), digest)
 
     def test_ui_palette(self) -> None:
         spec = json.loads(SPEC_PATH.read_text(encoding="utf-8"))

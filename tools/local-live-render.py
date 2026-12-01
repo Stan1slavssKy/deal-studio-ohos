@@ -174,6 +174,7 @@ def make_app():
             Binding("4", "view('metrics')", "Metrics", show=False),
             Binding("5", "view('reasoning')", "Reasoning", show=False),
             Binding("6", "view('tools')", "Tools", show=False),
+            Binding("7", "view('code')", "Code", show=False),
             Binding("/", "search", "Search"),
             Binding("s", "syntax", "Syntax"),
             Binding("t", "theme", "Theme"),
@@ -210,7 +211,7 @@ def make_app():
             self.selected: int | None = None
             self.following = True
             self.tail_output = True
-            self.view = "reply"
+            self.view = "code"
             self.search_term = ""
             self.syntax_enabled = True
             self._syntax_task: asyncio.Task | None = None
@@ -235,9 +236,10 @@ def make_app():
                     yield OptionList(id="requests")
                 with Vertical(id="detail"):
                     yield Static("Waiting for a model request", id="request-title", markup=False)
-                    yield Tabs(Tab("Reply", id="reply"), Tab("Prompt", id="prompt"),
+                    yield Tabs(Tab("Code", id="code"), Tab("Reply", id="reply"), Tab("Prompt", id="prompt"),
                                Tab("Errors", id="problem"), Tab("Metrics", id="metrics-tab"),
-                               Tab("Reasoning", id="reasoning"), Tab("Tools", id="tools"), id="tabs")
+                               Tab("Reasoning", id="reasoning"), Tab("Tools", id="tools"),
+                               active="metrics-tab" if self.view == "metrics" else self.view, id="tabs")
                     yield Static("", id="notice", markup=False)
                     yield Input(placeholder="Find in this view · Enter: next · Esc: close", id="search")
                     with ContentScroll(id="content-scroll", can_focus=True):
@@ -285,7 +287,7 @@ def make_app():
             size = event.size if event is not None else self.size
             self.screen.set_class(size.width < 90, "narrow")
             self.screen.set_class(size.height < 18, "tiny")
-            if self.is_running and self.tail_output and self.view in ("reply", "reasoning", "tools"):
+            if self.is_running and self.tail_output and self.view in ("code", "reply", "reasoning", "tools"):
                 self.call_after_refresh(self.anchor_output)
 
         def after_layout(self, screen: object) -> None:
@@ -314,12 +316,25 @@ def make_app():
             gutter.update("\n".join(rows))
 
         def anchor_output(self) -> None:
-            if self.tail_output and self.view in ("reply", "reasoning", "tools"):
+            if self.tail_output and self.view in ("code", "reply", "reasoning", "tools"):
                 for pane in self.query("#content-scroll"):
                     pane.scroll_end(animate=False, x_axis=False, immediate=True)
 
         def request(self) -> Request | None:
             return next((r for r in self.store.requests if r.sequence == self.selected), None)
+
+        def code_artifact(self, request: Request) -> Request | None:
+            return next((r for r in reversed(self.store.requests)
+                         if r.kind == "assembled source" and r.source == request.source
+                         and r.sequence <= request.sequence), None)
+
+        def code_content(self, request: Request | None) -> str:
+            artifact = self.code_artifact(request) if request is not None else None
+            if artifact is None:
+                return ("No assembled source recorded yet. Generate or refine a program on an updated phone "
+                        "to see the final source here.\n\nReply shows model output separately; "
+                        "JSON and patches are not the assembled program.")
+            return artifact.reply or "Receiving assembled source…"
 
         def tick(self) -> None:
             if not self.query("#metrics"):
@@ -384,6 +399,7 @@ def make_app():
                 self._syntax_pending = None
                 self._syntax_latest = ""
                 self.query_one("#body", Static).update(Text(
+                    self.code_content(None) if self.view == "code" else
                     "Ready when the model is.\n\nStart generation on the phone. Requests, prompts, repairs and replies "
                     "will appear here.\n\nCloud, local and server requests share this view.\n"
                     "The phone's selected generation mode is followed automatically.\n"
@@ -392,7 +408,9 @@ def make_app():
                 return
             title = Text(overflow="fold")
             title.append(f"{request.request_id.upper()}  ·  {request.kind}  ·  {request.turn.upper()}\n", style="bold")
-            title.append(f"{request.source.upper()}  ·  {request.model or ('on-device model' if request.source == 'local' else 'model not recorded')}  ·  "
+            model_label = ("final source marker" if request.kind == "assembled source" else
+                           request.model or ('on-device model' if request.source == 'local' else 'model not recorded'))
+            title.append(f"{request.source.upper()}  ·  {model_label}  ·  "
                          f"{request.time_label}  ·  {request.status.upper()}", style=self.status_color(request.status))
             self.query_one("#request-title", Static).update(title)
             notices = []
@@ -406,8 +424,16 @@ def make_app():
                 notices.append("Recorded prompt · --prompt prints the last full prompt for the phone's selected generation mode")
             if request.source == "cloud" and request.request_id.startswith("cloud "):
                 notices.append("Cloud snapshot · recorded after completion, not a live token stream")
+            artifact = self.code_artifact(request) if self.view == "code" else None
+            if artifact is not None:
+                if artifact.sequence < request.sequence:
+                    notices.append("last accepted source; generation in progress")
+                notices.append(f"Assembled source · {artifact.source.upper()} · {artifact.request_id}")
             self.query_one("#notice", Static).update("\n".join(notices))
+            kind = "program" if self.view == "code" else request.kind
+            syntax_view = self.view == "reply" or (self.view == "code" and artifact is not None)
             raw = {
+                "code": self.code_content(request),
                 "reply": request.reply or "Waiting for output…",
                 "prompt": request.prompt or "No prompt excerpt recorded.",
                 "problem": request.problem or "No compiler errors or repair checks recorded.",
@@ -415,25 +441,28 @@ def make_app():
                 "reasoning": request.reasoning or "No reasoning recorded.",
                 "tools": request.tool_calls or "No tool activity recorded.",
             }[self.view]
-            key = (request.sequence, self.view, raw, self.search_term, self.syntax_enabled, request.kind, request.source, self.dark_mode)
+            artifact_key = (artifact.sequence, artifact.source) if artifact is not None else None
+            key = (request.sequence, self.view, raw, self.search_term, self.syntax_enabled, kind,
+                   request.source, self.dark_mode, artifact_key)
             if key != self._body_key:
                 self._body_key = key
                 self._syntax_pending = None
                 clean = sanitize(raw).expandtabs(4)
-                context = (request.sequence, request.source, self.view, self.syntax_enabled, request.kind, self.dark_mode)
+                context = (request.sequence, request.source, self.view, self.syntax_enabled, kind,
+                           self.dark_mode, artifact_key)
                 if context != self._syntax_context or not clean.startswith(self._syntax_latest):
                     self._syntax_generation += 1
                     self._syntax_cache = None
                 self._syntax_context = context
                 self._syntax_latest = clean
-                if self.view == "reply" and self.syntax_enabled and len(clean) <= 8192:
-                    text = reply_text(clean, request.kind, self.dark_mode)
+                if syntax_view and self.syntax_enabled and len(clean) <= 8192:
+                    text = reply_text(clean, kind, self.dark_mode)
                     self._syntax_cache = text.copy()
                 else:
                     text = cached_reply_text(self._syntax_cache, clean) if self._syntax_cache is not None else Text(
                         clean, overflow="fold", no_wrap=False)
-                    if self.view == "reply" and self.syntax_enabled:
-                        self._syntax_pending = (self._syntax_generation, clean, request.kind, self.dark_mode)
+                    if syntax_view and self.syntax_enabled:
+                        self._syntax_pending = (self._syntax_generation, clean, kind, self.dark_mode)
                         if self._syntax_task is None or self._syntax_task.done():
                             self._syntax_task = asyncio.create_task(self.render_syntax())
                 if self.view == "problem" and request.problem:
@@ -443,13 +472,13 @@ def make_app():
                 self.query_one("#body", Static).update(text)
                 pane = self.query_one("#content-scroll", ContentScroll)
                 pane.border_title = {
-                    "reply": "OUTPUT", "prompt": "RECORDED PROMPT", "problem": "REPAIR DIAGNOSTICS",
+                    "code": "ASSEMBLED SOURCE", "reply": "OUTPUT", "prompt": "RECORDED PROMPT", "problem": "REPAIR DIAGNOSTICS",
                     "metrics": "MEASUREMENTS", "reasoning": "REASONING", "tools": "TOOL ACTIVITY",
                 }[self.view]
                 if self._selection_changed:
                     pane.scroll_home(animate=False)
                     self._selection_changed = False
-                if self.tail_output and self.view in ("reply", "reasoning", "tools"):
+                if self.tail_output and self.view in ("code", "reply", "reasoning", "tools"):
                     self.call_after_refresh(pane.scroll_end, animate=False, x_axis=False)
             self.refresh_metrics()
 
@@ -468,6 +497,9 @@ def make_app():
                 self.call_after_refresh(self.anchor_output)
 
         def metric_details(self, request: Request) -> str:
+            if request.kind == "assembled source":
+                return (f"Source: {request.source}\nFinal source marker · {request.status}\n\n"
+                        "Assembled program, not a model request. No model token or timing measurements.")
             cache_label = "Reused prefix" if request.cache_kind == "kept" else "Provider cached input"
             rows = [
                 ("Source", request.source), ("Model", request.model or "Not recorded"),
@@ -496,6 +528,10 @@ def make_app():
         def refresh_metrics(self) -> None:
             request = self.request()
             if request is None:
+                return
+            if request.kind == "assembled source":
+                self.query_one("#metrics", Static).update(
+                    f"FINAL SOURCE MARKER · {request.source.upper()} · {request.status.upper()} · not a model request")
                 return
             if request.finish is None:
                 elapsed = time.monotonic() - request.observed_at
@@ -546,7 +582,7 @@ def make_app():
             self.following = self.tail_output = True
             self.screen.remove_class("history-open")
             self.refresh_view()
-            if self.view in ("reply", "reasoning", "tools"):
+            if self.view in ("code", "reply", "reasoning", "tools"):
                 self.call_after_refresh(self.query_one("#content-scroll").scroll_end, animate=False, x_axis=False)
 
         def action_history(self) -> None:
@@ -606,7 +642,7 @@ def make_app():
             self.query_one("#content-scroll").focus()
 
         def action_help(self) -> None:
-            self.notify("Tab: switch focus · 1–4: Reply/Prompt/Errors/Metrics · 5: Reasoning · 6: Tools\n"
+            self.notify("Tab: switch focus · 7: Code · 1–4: Reply/Prompt/Errors/Metrics · 5: Reasoning · 6: Tools\n"
                         "[ / ]: requests · h: history · f: follow\n"
                         "Scroll up: hold output · /: find · s: syntax · t: GitHub light/dark · q: quit monitor, not the model\n"
                         "Select text with the mouse; use your terminal's copy shortcut.", title="VERA LIVE", timeout=10)

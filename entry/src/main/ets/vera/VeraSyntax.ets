@@ -1,4 +1,4 @@
-export const SYNTAX_SPEC_SHA256: string = "e2b9cd2b0f33add8cdbaca0619b8fd30663b35bf7ca88bfb4131b71d2f349821"
+export const SYNTAX_SPEC_SHA256: string = "1a1e4a6dd8452a34c1f095202abb1e70dac026cae9b71acdd81cd27bd5ef2de5"
 export const SYNTAX_SPEC_VERSION: number = 2
 
 export class SyntaxSpan {
@@ -275,8 +275,8 @@ const CONTEXT_SPACE_ROLES: string[] = ["plain"]
 const CONTEXT_SPACE: string = " \t\r\n"
 const CONTEXT_SETS: ContextSymbols[] = [
   new ContextSymbols("primitives", ["number", "boolean", "string", "void"]),
+  new ContextSymbols("namespaces", ["ui", "math", "time", "strings", "sdk", "gfx", "scene"]),
   new ContextSymbols("classes", []),
-  new ContextSymbols("namespaces", []),
 ]
 const COLLECTORS: ContextRule[] = [
   new ContextRule("classes", [new ContextGuard(1, 0, ["identifier"], false), new ContextGuard(0, -1, ["class"], false)]),

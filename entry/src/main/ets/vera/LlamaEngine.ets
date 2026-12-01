@@ -148,15 +148,14 @@ export class LlamaEngine {
       gr.inputTokens = native.inputTokens
       gr.outputTokens = native.outputTokens
       let end = new GenerationEnd()
-      gr.finishReason = typeof native.finishReason === 'string' && native.finishReason.length > 0 ? native.finishReason : 'unknown'
-      end.finish = gr.finishReason
+      end.finish = typeof native.finishReason === 'string' && native.finishReason.length > 0 ? native.finishReason : 'unknown'
       end.input_tokens = native.inputTokens
       end.output_tokens = native.outputTokens
       log.end(end)
       return gr
     } catch (e) {
-      log.fail('Local generation failed')
-      console.error('LlamaEngine generate failed: ' + redactGenerationError((e as Error).message || 'Local generation failed', key))
+      log.fail(redactGenerationError((e as Error).message || 'Local generation failed', key))
+      console.error('LlamaEngine generate failed: ' + (e as Error).message)
       return gr
     } finally {
       if (this.activeLog === log) { this.activeLog = null }

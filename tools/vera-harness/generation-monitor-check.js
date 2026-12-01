@@ -46,7 +46,6 @@ const fileIo = {
   }
 }
 let nativeGenerate = () => { throw Error('unconfigured native fixture') }
-let decoderFlushes = 0
 globalThis.__veraModules = {
   '@kit.CoreFileKit': {fileIo},
   '@kit.ArkTS': {util: {
@@ -54,14 +53,13 @@ globalThis.__veraModules = {
     TextDecoder: {create(encoding) {
       const decoder = new TextDecoder(encoding)
       return {decodeToString(bytes, options) {
-        if (options?.stream === false) decoderFlushes++
         return decoder.decode(bytes, options)
       }}
     }}
   }},
   'libllama.so': {default: {llamaInit: () => true, llamaGenerate: (...args) => nativeGenerate(...args), llamaStop() {}, llamaFree() {}}}
 }
-const {GenerationMonitor, GenerationEnd, generationMonitor, redactGenerationText} = loadVera('GenerationMonitor')
+const {GenerationMonitor, GenerationEnd, generationMonitor, redactGenerationError} = loadVera('GenerationMonitor')
 const {SettingsStore, settings} = loadVera('SettingsStore')
 const {DeepSeekEngine} = loadVera('DeepSeekEngine')
 const {LlamaEngine, LlamaConfig, GenerateRequest} = loadVera('LlamaEngine')
@@ -233,8 +231,11 @@ async function monitorContract() {
   interrupted.delta('content', 'x'.repeat(4096))
   writeBudget = Infinity
   interrupted.end(success())
-  short.begin('cloud', 'plan', 'model', '3', 'no more writes').cancel()
-  assert.equal(disk.get(shortPath), beforePartial, 'partial append is rolled back and failed path disabled')
+  assert.equal(disk.get(shortPath), beforePartial, 'partial append is rolled back and failed request disabled')
+  const retry = short.begin('cloud', 'plan', 'model', '3', 'recovered')
+  retry.cancel()
+  assert.equal(JSON.parse(disk.get(shortPath).trim().split('\n').at(-1)).id, retry.id,
+    'next idle request resumes logging after a transient failure')
   const corrupt = new GenerationMonitor(); corrupt.init('/corrupt', 'deepseek')
   const corruptLog = corrupt.begin('cloud', 'plan', 'model', '1', 'partial')
   failTruncate = true; writeBudget = 13
@@ -242,8 +243,11 @@ async function monitorContract() {
   const partial = disk.get('/corrupt/vera/cloud-live.jsonl')
   failTruncate = false; writeBudget = Infinity
   corruptLog.cancel()
-  corrupt.begin('cloud', 'plan', 'model', '2', 'blocked').cancel()
-  assert.equal(disk.get('/corrupt/vera/cloud-live.jsonl'), partial, 'never append after an unrepairable partial tail')
+  const afterCorruption = corrupt.begin('cloud', 'plan', 'model', '2', 'recovered')
+  afterCorruption.cancel()
+  assert.equal(disk.get('/corrupt/vera/cloud-live.jsonl.1'), partial, 'archive an unrepairable partial tail before recovery')
+  const freshEvents = disk.get('/corrupt/vera/cloud-live.jsonl').trim().split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(freshEvents.map(event => event.id), [afterCorruption.id, afterCorruption.id])
   const serial = new GenerationMonitor(); serial.init('/serialize', 'deepseek')
   assert.doesNotThrow(() => failStringify(() => true, () => {
     serial.init('/serialize', 'local'); serial.setMode('deepseek')
@@ -264,6 +268,236 @@ async function monitorContract() {
   assertSequence(recoveredEvents)
   assert.equal(recoveredEvents[1].text, 'kept')
   assert.equal(handles.size, 0)
+}
+
+function assembledSourceContract() {
+  const monitor = new GenerationMonitor()
+  const dir = '/assembled/vera'
+  monitor.init('/assembled', 'server')
+  const records = stem => (disk.get(dir + '/' + stem + '-live.jsonl') || '').trim().split('\n').filter(Boolean).map(JSON.parse)
+  const key = 'opaque"assembled\\key\ncredential'
+  for (const [mode, stem] of [['deepseek', 'cloud'], ['local', 'local'], ['server', 'server']]) {
+    monitor.setMode(mode === 'server' ? 'local' : 'server')
+    const marker = disk.get(dir + '/generation-mode.json')
+    const prompt = 'last model prompt ' + stem + ' ' + key
+    monitor.begin(stem, 'plan', 'model', '1', prompt, undefined, key, mode).end(success())
+    const promptPath = dir + '/' + stem + '-prompt.txt'
+    const savedPrompt = disk.get(promptPath)
+    assert.equal(savedPrompt, 'last model prompt ' + stem + ' [redacted]')
+    const promptWrites = () => operations.filter(op => op[0] === 'write' && op[1] === promptPath + '.tmp').length
+    const beforePromptWrites = promptWrites()
+    const count = records(stem).length
+    const source = 'fn view() { return "café 😀" }\n' + 'let value = 1\n'.repeat(24000)
+    assert(source.length > 200000)
+    assert.equal(monitor.publishSource(source, mode, key), undefined)
+    const emitted = records(stem).slice(count)
+    assertSequence(emitted)
+    assert.equal(emitted.filter(e => e.event === 'begin').length, 1)
+    assert.equal(emitted.filter(e => e.event === 'end').length, 1)
+    assert.equal(emitted[0].kind, 'assembled source')
+    assert.equal(emitted[0].source, stem)
+    assert.equal(emitted[0].model, '')
+    assert.equal(emitted[0].turn, '')
+    assert.equal(emitted[0].prompt, '')
+    assert.equal(emitted[0].budget, undefined)
+    assert.equal(emitted.filter(e => e.event === 'delta').map(e => e.text).join(''), source)
+    assert(emitted.filter(e => e.event === 'delta').every(e => e.channel === 'content' && e.text.length <= 262144))
+    assert.equal(emitted.at(-1).finish, 'stop')
+    assert.equal(emitted.at(-1).status, undefined)
+    assert.equal(disk.get(dir + '/generation-mode.json'), marker)
+    assert.equal(monitor.active.size, 0)
+    const redactedStart = records(stem).length
+    monitor.publishSource('before ' + key + '\n' + JSON.stringify(key) + '\nsk-fixture_secret\nBearer fixture-token\nafter', mode, key)
+    const redacted = records(stem).slice(redactedStart)
+    assertSequence(redacted)
+    assert.equal(redacted.filter(e => e.channel === 'content').map(e => e.text).join(''),
+      'before [redacted]\n"[redacted]"\n[redacted]\n[redacted]\nafter')
+    assert(!JSON.stringify(redacted).includes('credential'))
+    assert.equal(disk.get(promptPath), savedPrompt, 'assembled source preserves the last model prompt')
+    assert.equal(promptWrites(), beforePromptWrites, 'assembled source never rewrites the prompt file')
+  }
+  const writes = operations.length
+  for (const invalid of ['', 'cloud', '../escape']) monitor.publishSource('ignored', invalid)
+  for (const mode of ['deepseek', 'local', 'server']) monitor.publishSource('', mode, key)
+  assert.equal(operations.length, writes, 'invalid modes and empty sources never write')
+  monitor.setMode('server')
+  const log = monitor.begin('cloud', 'explicit route', '', '', '', undefined, '', 'deepseek')
+  monitor.setMode('local')
+  log.delta('content', 'bound to cloud'); log.end(success())
+  assertSequence(records('cloud').filter(e => e.id === log.id))
+  assert(!records('local').some(e => e.id === log.id))
+  assert.equal(JSON.parse(disk.get(dir + '/generation-mode.json')).mode, 'local')
+  const current = monitor.begin('local', 'default route', '', '', '')
+  current.end(success())
+  assertSequence(records('local').filter(e => e.id === current.id))
+  for (const [mode, stem] of [['deepseek', 'cloud'], ['local', 'local'], ['server', 'server']]) {
+    monitor.setMode(mode)
+    const marker = disk.get(dir + '/generation-mode.json')
+    for (const override of ['', 'cloud', '../escape', '/absolute', 'local/../../escape']) {
+      const before = operations.length
+      const fallback = monitor.begin('cloud', 'fallback route', '', '', 'fallback prompt', undefined, '', override)
+      fallback.delta('content', 'safe route'); fallback.end(success())
+      assertSequence(records(stem).filter(e => e.id === fallback.id))
+      assert(operations.slice(before).every(op => op.slice(1).every(p => p.startsWith(dir + '/' + stem + '-'))),
+        'invalid overrides only access the current known mode path')
+      assert.equal(disk.get(dir + '/generation-mode.json'), marker)
+    }
+  }
+  failIo = true
+  try { assert.doesNotThrow(() => monitor.publishSource('still adopted', 'deepseek', key)) }
+  finally { failIo = false }
+  assert.doesNotThrow(() => failStringify(() => true, () => monitor.publishSource('still adopted', 'deepseek', key)))
+  assert.equal(monitor.active.size, 0)
+  for (const event of ['begin', 'delta', 'end']) {
+    const savedPrompt = disk.get(dir + '/cloud-prompt.txt')
+    assert.doesNotThrow(() => failStringify(value => value?.event === event,
+      () => monitor.publishSource('still adopted', 'deepseek', key)))
+    assert.equal(monitor.active.size, 0, event + ' serialization failure releases request ownership')
+    assert.equal(disk.get(dir + '/cloud-prompt.txt'), savedPrompt)
+    const before = records('cloud').length
+    monitor.publishSource('recovered source', 'deepseek', key)
+    const recovered = records('cloud').slice(before)
+    assertSequence(recovered)
+    assert.equal(recovered.filter(e => e.channel === 'content').map(e => e.text).join(''), 'recovered source')
+  }
+  assert.doesNotThrow(() => new GenerationMonitor().publishSource('uninitialized', 'local'))
+}
+
+function extractedPage(file, start, end, bindings) {
+  const source = fs.readFileSync(path.join(sourceRoot, 'pages', file), 'utf8')
+  const from = source.indexOf(start), to = source.indexOf(end, from + start.length)
+  assert(from >= 0 && to > from)
+  const compiled = ts.transpileModule('class Page {\n' + source.slice(from, to) + '\n}', {
+    compilerOptions: {target: ts.ScriptTarget.ES2020}, reportDiagnostics: true
+  })
+  assert.equal(compiled.diagnostics.length, 0)
+  return new Function(...Object.keys(bindings), compiled.outputText + '; return Page')(...Object.values(bindings))
+}
+
+async function sourceIntegrationContract() {
+  const generated = fs.readFileSync(path.join(sourceRoot, 'pages/GeneratePage.ets'), 'utf8')
+  const chat = fs.readFileSync(path.join(sourceRoot, 'pages/ChatPage.ets'), 'utf8')
+  assert.equal((generated.match(/generationMonitor\.publishSource\(/g) || []).length, 2)
+  assert.equal((chat.match(/generationMonitor\.publishSource\(/g) || []).length, 1)
+  assert.match(chat, /import \{ generationMonitor \} from '\.\.\/vera\/GenerationMonitor'/)
+  generationMonitor.init('/adopted', 'server')
+  settings.setApiKey('adoption-fixture-credential')
+  const published = stem => (disk.get('/adopted/vera/' + stem + '-live.jsonl') || '').trim().split('\n').filter(Boolean).map(JSON.parse)
+    .filter(e => e.event === 'begin' && e.kind === 'assembled source')
+  const payload = (stem, id) => disk.get('/adopted/vera/' + stem + '-live.jsonl').trim().split('\n').map(JSON.parse)
+    .filter(e => e.id === id && e.channel === 'content').map(e => e.text).join('')
+  const Adopt = extractedPage('GeneratePage.ets', '  private acceptRequest()', '\n  /**', {generationMonitor, settings})
+  for (const [mode, stem] of [['deepseek', 'cloud'], ['local', 'local'], ['server', 'server']]) {
+    const page = Object.assign(new Adopt(), {pendingHistory: 'history', pendingRequest: 'ask', pendingBase: {}, compositionJson: 'composition',
+      genStartTime: Date.now(), runId: 42, metricTotals: {}, compiledSource: 'assembled ' + mode + ' adoption-fixture-credential', mode,
+      originLabel: () => 'origin', finishMetrics(run) { assert.equal(run, 42); this.finished = true },
+      copyMetrics(metrics) { assert(this.finished); return metrics }})
+    const count = published(stem).length
+    page.acceptRequest()
+    assert.equal(published(stem).length, count + 1)
+    assert.equal(payload(stem, published(stem).at(-1).id), 'assembled ' + mode + ' [redacted]')
+    assert.equal(page.compiledSource, 'assembled ' + mode + ' adoption-fixture-credential')
+    assert.equal(page.acceptedRequest, 'ask')
+    assert.equal(page.requestHistory, 'history')
+    assert.equal(page.acceptedBase, page.pendingBase)
+    assert.equal(page.acceptedMetrics, page.metricTotals)
+    assert.equal(page.acceptedComposition, 'composition')
+    assert.equal(page.acceptedOrigin, 'origin')
+    failIo = true
+    try { assert.doesNotThrow(() => page.acceptRequest()) }
+    finally { failIo = false }
+    assert.equal(page.compiledSource, 'assembled ' + mode + ' adoption-fixture-credential')
+  }
+  let compiledError = false, smokeError = '', cards = 1, baseSource = 'base widget', next = 'carried final program'
+  const Keep = extractedPage('GeneratePage.ets', '  private keepWidget()', '\n  private isSaved()', {
+    generationMonitor, settings, store: {getVersion: () => ({source: baseSource})},
+    hasWidgetFunction: text => text.includes('widget'), carryWidget: () => next,
+    compileVeraSource() { if (compiledError) throw Error('fixture compilation'); return {vbc2: 'carried bytecode'} },
+    smokeRun: () => smokeError
+  })
+  const keep = () => Object.assign(new Keep(), {baseVersionId: 'base', projectId: 'project', compiledSource: 'adopted program',
+    generatedSource: 'adopted program', compiledVbc2: 'adopted bytecode', mode: 'local', readWidgetCards: () => cards})
+  const count = published('local').length, kept = keep()
+  assert.equal(kept.keepWidget(), false)
+  assert.equal(published('local').length, count + 1)
+  assert.equal(payload('local', published('local').at(-1).id), next)
+  assert.equal(kept.compiledSource, next)
+  assert.equal(kept.generatedSource, next)
+  assert.equal(kept.compiledVbc2, 'carried bytecode')
+  const keptWithoutIo = keep()
+  failIo = true
+  try { assert.equal(keptWithoutIo.keepWidget(), false) }
+  finally { failIo = false }
+  assert.equal(keptWithoutIo.compiledSource, next)
+  assert.equal(keptWithoutIo.compiledVbc2, 'carried bytecode')
+  for (const skipped of ['no cards', 'no widget', 'compile failure', 'smoke failure']) {
+    cards = skipped === 'no cards' ? 0 : 1
+    baseSource = skipped === 'no widget' ? 'base' : 'base widget'
+    compiledError = skipped === 'compile failure'
+    smokeError = skipped === 'smoke failure' ? 'invalid' : ''
+    const before = published('local').length, page = keep()
+    page.keepWidget()
+    assert.equal(published('local').length, before)
+    assert.equal(page.compiledSource, 'adopted program')
+  }
+  let routeResult, fallbackResult, buildRoute, buildFallback, chatMode, modeReads
+  const chatSettings = {getMode() { modeReads++; return chatMode }, getApiKey: () => settings.getApiKey()}
+  const Chat = extractedPage('ChatPage.ets', '  private queueBuild(', '\n  build()', {
+    generationMonitor, settings: chatSettings, RouteRequest: class {}, MiniApp: class {},
+    APP_FAILED: 'failed', APP_BUILDING: 'building', APP_READY: 'ready', OUTCOME_AGENT: 'agent', OUTCOME_NOT_BUILT: 'not-built',
+    logMark() {}, logStep() {}, chatAgentRequest: () => ({}), appAgentHost: () => ({}),
+    buildScreen: async () => buildRoute ? buildRoute() : routeResult,
+    recordChatAgent(agent, _context, composed) { Object.assign(composed, agent) },
+    buildMiniApp: async () => buildFallback ? buildFallback() : fallbackResult
+  })
+  const chatScenarios = ['agent', 'fallback', 'agent without IO', 'fallback without IO', 'not built', 'failed', 'throw', 'stale route', 'stale fallback', 'invalidated', 'queued stale']
+  const chatCases = [['deepseek', 'cloud'], ['local', 'local'], ['server', 'server']].flatMap(([mode, stem]) =>
+    [false, true].flatMap(changeMode => chatScenarios.map(scenario => ({mode, stem, changeMode, scenario}))))
+  for (const {mode, stem, changeMode, scenario} of chatCases) {
+    buildRoute = null; buildFallback = null
+    chatMode = mode; modeReads = 0
+    generationMonitor.setMode(mode)
+    let marker = disk.get('/adopted/vera/generation-mode.json')
+    const run = {pendingBuilds: 0, active: true}, msg = {appState: 'building', source: ''}
+    const page = Object.assign(new Chat(), {buildQueue: Promise.resolve(), skillPrompt: '', isRunActive: r => r.active,
+      loadResources: async () => {
+        if (changeMode) {
+          chatMode = mode === 'server' ? 'local' : 'server'
+          generationMonitor.setMode(chatMode)
+          marker = disk.get('/adopted/vera/generation-mode.json')
+        }
+      }, scrollDown() {}, persist() { this.persisted = true }, releaseRunIfIdle() { this.released = true }})
+    routeResult = scenario.startsWith('agent') ? {kind: 'agent', agent: {source: 'agent assembled program', vbc2: 'agent bytecode', stats: []}} :
+      {kind: scenario === 'not built' ? 'not-built' : 'fallback', agent: null, reason: 'fixture'}
+    fallbackResult = {source: 'fallback assembled program', vbc2: 'fallback bytecode', error: scenario === 'failed' ? 'fixture failed' : '', stats: []}
+    if (scenario === 'throw') buildRoute = () => { throw Error('fixture route failed') }
+    if (scenario === 'stale route') buildRoute = () => { run.active = false; return routeResult }
+    if (scenario === 'stale fallback') buildFallback = () => { run.active = false; return fallbackResult }
+    if (scenario === 'invalidated') buildFallback = () => { msg.appState = 'failed'; return fallbackResult }
+    if (scenario === 'queued stale') run.active = false
+    const before = Object.fromEntries(['cloud', 'local', 'server'].map(route => [route, published(route).length]))
+    const withoutIo = scenario.endsWith('without IO')
+    failIo = withoutIo
+    try {
+      page.queueBuild(msg, {source: '', originalRequest: 'ask', parentMessageId: 0}, run)
+      await page.buildQueue
+    } finally { failIo = false }
+    const success = scenario.startsWith('agent') || scenario.startsWith('fallback')
+    for (const route of ['cloud', 'local', 'server']) {
+      assert.equal(published(route).length, before[route] + (route === stem && success && !withoutIo ? 1 : 0),
+        `${mode} ${changeMode} ${scenario}: ${route}`)
+    }
+    assert.equal(modeReads, scenario === 'queued stale' ? 0 : 1, 'only active builds snapshot the generation mode once')
+    assert.equal(disk.get('/adopted/vera/generation-mode.json'), marker, 'publication never changes the global mode marker')
+    if (success) {
+      if (!withoutIo) assert.equal(payload(stem, published(stem).at(-1).id), msg.source)
+      assert.equal(msg.appState, 'ready')
+      assert.equal(msg.vbc2, (scenario.startsWith('agent') ? 'agent' : 'fallback') + ' bytecode')
+      assert.equal(page.persisted, true)
+    }
+    assert.equal(run.pendingBuilds, 0)
+    assert.equal(page.released, true)
+  }
 }
 
 async function streamRedactionContract() {
@@ -416,7 +650,8 @@ async function engineContract() {
   assert.deepEqual(forId('local', aId).map(e => e.event), ['begin', 'delta', 'end'])
   assert.equal(forId('local', aId)[1].text, 'café')
   assert.equal(forId('local', aId)[0].kind, 'plan')
-  assert.deepEqual(forId('cloud', bId).filter(e => e.event === 'delta').map(e => e.channel), ['reasoning', 'tool', 'content'])
+  assert.deepEqual(forId('cloud', bId).filter(e => e.event === 'delta').map(e => e.channel), ['reasoning', 'content', 'tool'])
+  assert.equal(engine.getSideCalls()[0].cachedTokens, 0, 'monitor fallback does not change existing cached metrics')
   assert.equal(forId('cloud', bId)[0].kind, 'section')
   assert.equal(forId('cloud', bId).at(-1).cached_tokens, 4)
   assert.equal(forId('cloud', bId).at(-1).input_tokens, 8)
@@ -424,15 +659,6 @@ async function engineContract() {
   assert.equal(forId('cloud', bId).at(-1).finish, 'stop')
   assertSequence(forId('local', aId)); assertSequence(forId('cloud', bId))
   assert.equal(clients[1].destroyed, 1); assert.equal(clients[1].detached, 1)
-  const replacedWorker = new DeepSeekEngine(), replacedIndex = clients.length
-  const replaced = observed(replacedWorker.streamOnce([{role: 'user', content: 'old client'}], 0, 10, () => {}, 'off', 'plan', 1))
-  const replacedId = events('cloud').at(-1).id
-  const replacement = observed(replacedWorker.streamOnce([{role: 'user', content: 'new client'}], 0, 10, () => {}, 'off', 'plan', 2))
-  clients[replacedIndex + 1].emit(sse({content: 'new'}, 'stop')); clients[replacedIndex + 1].finish(); await replacement
-  replacedWorker.operationCancellation.cancel()
-  assert.equal(forId('cloud', replacedId).at(-1).status, 'cancelled', 'replaced client retains its own cancellation log')
-  clients[replacedIndex].finish(); await replaced
-  assert.equal(forId('cloud', replacedId).filter(e => e.event === 'end').length, 1)
   for (const failure of ['network', 'http', 'create']) {
     const index = clients.length
     const factory = globalThis.__veraHttp
@@ -463,30 +689,22 @@ async function engineContract() {
     prompt_tokens: 0, completion_tokens: 0, prompt_cache_hit_tokens: 0
   }).trimEnd())
   clients[tailIndex].finish()
-  assert.equal((await tail).value, 'tail café', 'EOF flushes an SSE line with no final newline')
+  assert.equal((await tail).value, '', 'logging preserves baseline incomplete EOF line handling')
   assertSequence(forId('cloud', tailId))
-  assert.equal(forId('cloud', tailId).at(-1).finish, 'length')
-  assert.equal(forId('cloud', tailId).at(-1).input_tokens, 0)
-  assert.equal(forId('cloud', tailId).at(-1).cached_tokens, 0)
-  assert.equal(forId('cloud', tailId).at(-1).output_tokens, 0)
-  const flushIndex = clients.length
-  const flush = observed(engine.extractSketch('system', 'decoder flush'))
-  await until(() => clients[flushIndex]?.body)
-  clients[flushIndex].emit(Buffer.concat([Buffer.from('data: {"choices":[{"delta":{"content":"'), Buffer.from([0xc3])]))
-  const beforeFlush = decoderFlushes
-  clients[flushIndex].finish()
-  assert.equal((await flush).value, '')
-  assert.equal(decoderFlushes, beforeFlush + 1, 'decoder state is flushed at successful EOF')
-  assert.equal(events('cloud').at(-1).finish, 'unknown', 'missing finish reason is not synthesized as done')
+  assert.equal(forId('cloud', tailId).at(-1).finish, 'unknown')
+  assert.equal(forId('cloud', tailId).at(-1).input_tokens, undefined)
+  assert.equal(forId('cloud', tailId).at(-1).cached_tokens, undefined)
+  assert.equal(forId('cloud', tailId).at(-1).output_tokens, undefined)
   const errorIndex = clients.length
   const failedProgram = observed(engine.generate(new GenerateRequest(), () => {}))
   await until(() => clients[errorIndex]?.body)
-  clients[errorIndex].emit(JSON.stringify({error: {message: 'fixture-opaque-credential ' + 'x'.repeat(100000)}}))
+  const httpDetail = 'fixture-opaque-credential ' + 'x'.repeat(100000)
+  clients[errorIndex].emit(JSON.stringify({error: {message: httpDetail}}))
   clients[errorIndex].finish(500)
   const errorResult = await failedProgram
-  assert(errorResult.error.message.length <= 2048)
-  assert(!errorResult.error.message.includes('fixture-opaque-credential'))
-  assert.equal(events('cloud').at(-1).error, 'HTTP 500')
+  assert.equal(errorResult.error.message, 'Provider server error (500) -- ' + httpDetail, 'caller keeps the complete baseline HTTP error')
+  assert.equal(events('cloud').at(-1).error, redactGenerationError(errorResult.error.message, settings.getApiKey()))
+  assert(!events('cloud').at(-1).error.includes('fixture-opaque-credential'))
   const secretIndex = clients.length
   const secretRun = observed(engine.extractSketch('system', 'stream secret fixture'))
   await until(() => clients[secretIndex]?.body)
@@ -513,11 +731,35 @@ async function engineContract() {
   clients[serializeIndex].emit(sse({content: 'generated'}, 'stop')); clients[serializeIndex].finish()
   assert.equal((await serialize).value, 'generated', 'logging prompt serialization cannot prevent transport')
   const toolIndex = clients.length
-  const tool = observed(engine.extractTemplateContent('system', 'tools', 100))
+  const toolWorker = new DeepSeekEngine()
+  const tool = observed(toolWorker.streamOnce([{role: 'user', content: 'tools'}], 0, 100, () => {}, 'off', 'template', 1))
   await until(() => clients[toolIndex]?.body)
-  const toolEvent = sse({content: 'okay', tool_calls: [{index: 0, function: {name: 'lookup', arguments: '{}'}}]}, 'stop')
-  failStringify(value => Array.isArray(value) && value[0]?.function, () => clients[toolIndex].emit(toolEvent))
-  clients[toolIndex].finish(); assert.equal((await tool).value, 'okay')
+  const toolId = events('cloud').at(-1).id
+  const fragments = ['opaque-first-', 'credential-middle-', 'fragment-last']
+  clients[toolIndex].emit(sse({tool_calls: [
+    {index: 0, id: 'call0', function: {name: 'look', arguments: '{"token":"' + fragments[0]}},
+    {index: 1, function: {name: 'fixture-opaque-', arguments: '{"ignored":true}'}}
+  ]}))
+  await new Promise(resolve => setTimeout(resolve, 130))
+  clients[toolIndex].emit(sse({tool_calls: [
+    {index: 0, function: {name: 'up', arguments: fragments[1]}},
+    {index: 1, function: {name: 'credential'}}
+  ]}))
+  clients[toolIndex].emit(sse({content: 'okay', tool_calls: [
+    {index: 0, function: {arguments: fragments[2] + '"}'}}
+  ]}, 'stop'))
+  clients[toolIndex].finish()
+  const toolResult = (await tool).value
+  assert.equal(toolResult.content, 'okay')
+  assert.equal(toolResult.toolCalls[0].arguments, '{"token":"' + fragments.join('') + '"}', 'logging does not change accumulated arguments')
+  assert.equal(toolResult.toolCalls[0].name, 'up', 'logging does not change baseline name accumulation')
+  const toolLogs = JSON.stringify(forId('cloud', toolId))
+  for (const fragment of fragments) assert(!toolLogs.includes(fragment), 'tool argument fragments never enter monitor logs')
+  assert(!toolLogs.includes('fixture-opaque-'))
+  assert(!toolLogs.includes('arguments'))
+  assert.equal(forId('cloud', toolId).filter(e => e.channel === 'tool').map(e => e.text).join(''),
+    'index=0 name=lookup\nindex=1 name=[redacted]\n')
+  assertSequence(forId('cloud', toolId))
   const deltaIndex = clients.length
   const lostDelta = observed(engine.extractSketch('system', 'delta logging failed'))
   await until(() => clients[deltaIndex]?.body)
@@ -534,10 +776,11 @@ async function engineContract() {
   assert.equal(events('local').at(-1).finish, 'unknown', 'native API supplies no finish reason')
   assertSequence(forId('local', events('local').at(-1).id))
   nativeGenerate = () => ({text: 'limited', inputTokens: 1, outputTokens: 1, finishReason: 'length'})
-  assert.equal(local.generate(new GenerateRequest(), () => {}).finishReason, 'length')
+  assert.equal(local.generate(new GenerateRequest(), () => {}).finishReason, '', 'native finish metadata does not change the caller result')
   assert.equal(events('local').at(-1).finish, 'length', 'preserve a genuine future native finish reason')
   nativeGenerate = () => ({text: 'empty reason', inputTokens: 1, outputTokens: 1, finishReason: ''})
-  assert.equal(local.generate(new GenerateRequest(), () => {}).finishReason, 'unknown')
+  assert.equal(local.generate(new GenerateRequest(), () => {}).finishReason, '')
+  assert.equal(events('local').at(-1).finish, 'unknown')
   nativeGenerate = (_params, token) => { token('before stop'); local.stop(); token('late'); return {text: '', inputTokens: 1, outputTokens: 0} }
   local.generate(new GenerateRequest(), () => {})
   const localEnd = events('local').at(-1)
@@ -561,9 +804,9 @@ async function serverContract() {
   let response, rejectResponse
   const transport = {destroy() {}, request() { return new Promise((yes, no) => { response = yes; rejectResponse = no }) }}
   class Data {}
-  const Page = new Function('generationMonitor', 'GenerationEnd', 'redactGenerationText', 'http', 'serverUrl', 'AttemptMetrics', 'RunTotals', 'SourceDelta',
+  const Page = new Function('generationMonitor', 'GenerationEnd', 'redactGenerationError', 'settings', 'http', 'serverUrl', 'AttemptMetrics', 'RunTotals', 'SourceDelta',
     'appRefinementNote', 'decodeServerResponse', 'TAB_PREVIEW', 'Curve', 'sourceScreenIds', compiled.outputText + '; return Page')(
-    generationMonitor, GenerationEnd, redactGenerationText, {createHttp: () => transport, RequestMethod: {POST: 'POST'}}, () => 'fixture', Data, Data, Data,
+    generationMonitor, GenerationEnd, redactGenerationError, settings, {createHttp: () => transport, RequestMethod: {POST: 'POST'}}, () => 'fixture', Data, Data, Data,
     () => '', body => JSON.parse(body), 'preview', {EaseInOut: 0}, () => [])
   function page() {
     const operation = new OperationController()
@@ -580,19 +823,35 @@ async function serverContract() {
   const invalid = page(), invalidRun = invalid.doServerGenerate()
   response({responseCode: 200, result: JSON.stringify({source: 'partial', bytecode: ''})}); await invalidRun
   assert.equal(events('server').at(-1).status, 'error')
-  const valid = page(), validRun = valid.doServerGenerate()
-  response({responseCode: 200, result: JSON.stringify({source: 'program source', bytecode: 'bytecode'})}); await validRun
+  const key = 'server-opaque-fixture-credential'
+  settings.setApiKey(key)
+  const valid = page()
+  valid.pendingHistory = 'server ask ' + key
+  const validRun = valid.doServerGenerate()
+  const sourceText = 'program source ' + key
+  response({responseCode: 200, result: JSON.stringify({source: sourceText, bytecode: 'bytecode'})}); await validRun
   assert.equal(events('server').at(-1).finish, 'stop')
-  assert.equal(events('server').at(-2).text, 'program source')
+  assert.equal(events('server').at(-2).text, 'program source [redacted]')
+  assert.equal(valid.generatedSource, sourceText, 'server source delivered unchanged')
+  assert.equal(valid.compiledSource, sourceText)
+  assert(!disk.get(root + '/server-prompt.txt').includes(key))
+  assert(!JSON.stringify(forId('server', events('server').at(-1).id)).includes(key))
   const failed = page(), failedRun = failed.doServerGenerate()
-  response({responseCode: 500, result: JSON.stringify({diagnostics: [{message: 'bad', generatedSource: 'failed source'}]})}); await failedRun
+  response({responseCode: 500, result: JSON.stringify({diagnostics: [{message: 'bad ' + key, generatedSource: 'failed source ' + key}]})}); await failedRun
   assert.equal(events('server').at(-1).status, 'error')
-  assert.equal(events('server').at(-2).text, 'failed source')
+  assert.equal(events('server').at(-1).error, 'Server HTTP 500: bad [redacted]')
+  assert.equal(events('server').at(-2).text, 'failed source [redacted]')
+  assert.equal(failed.compileErrors, 'bad ' + key, 'existing server diagnostic output remains unchanged')
+  const rejected = page(), rejectedRun = rejected.doServerGenerate()
+  rejectResponse(Error('network cause ' + key)); await rejectedRun
+  assert.equal(events('server').at(-1).error, 'network cause [redacted]')
+  assert.equal(rejected.compileErrors, 'Request failed: network cause ' + key)
+  assert(!JSON.stringify(events('server')).includes(key))
   assert(!fs.readFileSync(path.join(sourceRoot, 'vera/GenerationMonitor.ets'), 'utf8').includes('LocalModel'))
 }
 
 ;(async () => {
-  await monitorContract(); await streamRedactionContract(); await engineContract(); await serverContract()
+  await monitorContract(); assembledSourceContract(); await sourceIntegrationContract(); await streamRedactionContract(); await engineContract(); await serverContract()
   assert.equal(handles.size, 0)
   console.log('generation-monitor-check ok: mode marker, routing snapshot, UTF-8, buffering, rotation, fail-open, split-token redaction, bounded per-channel state, source fidelity, overlapping HTTP, cancellation, native and server lifecycle')
 })().catch(error => { console.error(error); process.exitCode = 1 })

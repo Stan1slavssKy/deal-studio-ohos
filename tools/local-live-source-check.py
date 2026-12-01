@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import os
 import re
@@ -12,8 +13,8 @@ from collections.abc import Callable
 from typing import Any
 from unittest.mock import patch
 
-from local_live import LiveStore
-from local_live_source import PHONE_DIR, PhoneSource, _Bookmark, _MAX_JSON_LINE
+from local_live import MAX_MARKER_CHARS, LiveStore
+from local_live_source import PHONE_DIR, PhoneSource, _Bookmark, _MAX_JSON_LINE, _MAX_JSON_SCAN
 
 
 LOCAL = "======== request 1 · screen · first · 12:00:00\n--- reply:\n世界\r\n".encode()
@@ -133,8 +134,14 @@ class FakeSource(PhoneSource):
             raise AssertionError(count)
 
 
-def event(kind: str, identity: str, **fields: str) -> bytes:
-    return (json.dumps({"event": kind, "id": identity, **fields}, ensure_ascii=False) + "\n").encode()
+def event(action: str, identity: str, **fields: Any) -> bytes:
+    defaults: dict[str, Any] = {}
+    if action == "begin":
+        defaults = {"source": "local", "kind": "screen", "model": "fixture",
+                    "turn": "first", "time": "12:00:00", "prompt": "ask"}
+    elif action == "delta":
+        defaults = {"channel": "content"}
+    return (json.dumps({"event": action, "id": identity, **defaults, **fields}, ensure_ascii=False) + "\n").encode()
 
 
 class SourceTests(unittest.IsolatedAsyncioTestCase):
@@ -524,7 +531,8 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(count <= 1025 for count in source.marker_reads))
 
     async def test_modes_latest_begin_json_byte_offsets_and_all(self) -> None:
-        first = event("begin", "first", prompt="世界") + event("delta", "first", text="café")
+        first = (event("begin", "first", prompt="世界") + event("delta", "first", text="café")
+                 + event("end", "first", finish="stop"))
         last = event("begin", "last", prompt="世界") + event("delta", "last", text="new")
         suffix = b'{"event":"begin","id":"unfinished"'
         for mode, stem in (("deepseek", "cloud"), ("local", "local"), ("server", "server")):
@@ -536,13 +544,359 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
                     store = RecordingStore()
                     output: list[bytes] = []
                     await self.poll(source, store, [], output.append)
-                    self.assertEqual(b"".join(output), (first if all_requests else b"") + last + suffix)
+                    self.assertEqual(b"".join(output), (first if all_requests else b"") + last)
                     self.assertEqual(b"".join(store.feeds), (first if all_requests else b"") + last)
                     self.assertIn(f"mode={mode}, log={stem}-live.jsonl", store.connection)
                     self.assertFalse(any("grep -b" in args[-1] for args in source.calls))
 
+    async def test_attach_retains_completed_artifact_before_latest_json_and_capture(self) -> None:
+        code = 'function view() { return "世界"; }\n'
+        for mode, stem in (("deepseek", "cloud"), ("local", "local"), ("server", "server")):
+            for sequenced in (False, True):
+                for history in (b"", event("begin", "old") + event("end", "old", finish="stop")):
+                    with self.subTest(mode=mode, sequenced=sequenced, history=bool(history)):
+                        def record(action: str, identity: str, seq: int, **fields: Any) -> bytes:
+                            return event(action, identity, **({"seq": seq} if sequenced else {}), **fields)
+
+                        artifact = (record("begin", "artifact", 0, source=stem, kind="assembled source",
+                                           model="", turn="", prompt="")
+                                    + record("delta", "artifact", 1, text=code)
+                                    + record("end", "artifact", 2, finish="stop"))
+                        latest = (record("begin", "latest", 0, source=stem, kind="plan",
+                                         prompt="世界" * 25000)
+                                  + record("delta", "latest", 1, text='{"plan":'))
+                        tail = (record("delta", "latest", 2, text='"next"}')
+                                + record("end", "latest", 3, finish="stop"))
+                        source = FakeSource()
+                        source.mode(mode)
+                        source.files[stem + "-live.jsonl"] = history + artifact + latest
+                        store = RecordingStore()
+                        output: list[bytes] = []
+
+                        def append() -> None:
+                            source.files[stem + "-live.jsonl"] = history + artifact + latest + tail
+
+                        await self.poll(source, store, [append], output.append)
+                        capture = b"".join(output)
+                        self.assertEqual(capture, artifact + latest + tail)
+                        self.assertEqual(capture, b"".join(store.feeds))
+                        for size in (1, len(capture)):
+                            replay = LiveStore()
+                            for offset in range(0, len(capture), size):
+                                replay.feed(capture[offset:offset + size])
+                            replay.end_stream()
+                            self.assertEqual([request.request_id for request in replay.requests],
+                                             ["artifact", "latest"])
+                            self.assertEqual([request.reply for request in replay.requests],
+                                             [code, '{"plan":"next"}'])
+                            self.assertTrue(all(request.finish == "stop" for request in replay.requests))
+                            self.assertIs(replay.current, replay.requests[-1])
+                        self.assertEqual(store.requests[0].kind, "assembled source")
+                        self.assertEqual(store.requests[0].reply, code)
+                        self.assertEqual(store.current, store.requests[-1])
+
+    async def test_attach_retains_only_newest_completed_artifact(self) -> None:
+        old = (event("begin", "previous", kind="assembled source")
+               + event("delta", "previous", text="previous code")
+               + event("end", "previous", finish="stop"))
+        newest = (event("begin", "newest", kind="assembled source", prompt="世界" * 25000)
+                  + event("delta", "newest", text="accepted code")
+                  + event("end", "newest", finish="stop"))
+        for latest in (b"", event("begin", "plan", kind="plan") + event("end", "plan", finish="stop")):
+            for all_requests in (False, True):
+                with self.subTest(latest=bool(latest), all_requests=all_requests):
+                    source = FakeSource(all_requests=all_requests)
+                    source.mode("local")
+                    source.files["local-live.jsonl"] = old + newest + latest
+                    store = RecordingStore()
+                    output: list[bytes] = []
+                    await self.poll(source, store, [], output.append)
+                    expected = (old if all_requests else b"") + newest + latest
+                    self.assertEqual(b"".join(output), expected)
+                    self.assertEqual(b"".join(store.feeds), expected)
+                    self.assertEqual([request.request_id for request in store.requests],
+                                     (["previous"] if all_requests else []) + ["newest"]
+                                     + (["plan"] if latest else []))
+                    self.assertTrue(all(request.finish == "stop" for request in store.requests))
+
+    async def test_attach_artifact_preserves_earlier_active_concurrent_begin(self) -> None:
+        history = (event("begin", "old", kind="assembled source")
+                   + event("end", "old", finish="stop"))
+        for active_first in (False, True):
+            with self.subTest(active_first=active_first):
+                active = event("begin", "active") + event("delta", "active", text="started")
+                artifact = (event("begin", "artifact", kind="assembled source")
+                            + event("delta", "artifact", text="accepted code")
+                            + event("end", "artifact", finish="stop"))
+                latest = event("begin", "latest", kind="plan") + event("end", "latest", finish="stop")
+                retained = (active + artifact if active_first else artifact + active) + latest
+                source = FakeSource()
+                source.mode("local")
+                source.files["local-live.jsonl"] = history + retained
+                store = RecordingStore()
+                output: list[bytes] = []
+                tail = (event("delta", "active", text=" continued")
+                        + event("end", "active", finish="stop"))
+
+                def append() -> None:
+                    source.files["local-live.jsonl"] = history + retained + tail
+
+                await self.poll(source, store, [append], output.append)
+                self.assertEqual(b"".join(output), retained + tail)
+                self.assertEqual(b"".join(output), b"".join(store.feeds))
+                self.assertEqual(len(store.requests), 3)
+                self.assertEqual(next(request.reply for request in store.requests
+                                      if request.request_id == "active"), "started continued")
+                self.assertTrue(all(request.finish == "stop" for request in store.requests))
+
+    async def test_attach_ignores_malformed_artifact_begins(self) -> None:
+        invalid = [
+            event("begin", " ", kind="assembled source"),
+            event("begin", "x" * (MAX_MARKER_CHARS + 1), kind="assembled source"),
+            event("begin", "bad", kind="assembled source", source="unknown"),
+            b'{"event":"begin","id":"bad","kind":"assembled source"}\n',
+            b'{"event":"begin","kind":"assembled source",broken}\n',
+            event("begin", "bad", kind="assembled source", prompt="x" * _MAX_JSON_LINE),
+        ]
+        invalid.extend(event("begin", "bad", kind="assembled source", seq=seq)
+                       for seq in (None, True, -1, 1, 10**18 + 1))
+        invalid.extend(event("begin", "bad", kind="assembled source", **{field: None})
+                       for field in ("model", "turn", "time", "prompt"))
+        latest = event("begin", "latest", kind="plan") + event("delta", "latest", text='{"next":1}')
+        for malformed in invalid:
+            with self.subTest(malformed=malformed[:100]):
+                source = FakeSource()
+                source.mode("local")
+                source.files["local-live.jsonl"] = malformed + latest
+                store = RecordingStore()
+                output: list[bytes] = []
+                await self.poll(source, store, [], output.append)
+                self.assertEqual(b"".join(output), latest)
+                self.assertEqual([request.request_id for request in store.requests], ["latest"])
+                self.assertEqual(store.requests[0].reply, '{"next":1}')
+
+    async def test_attach_malformed_newer_artifact_does_not_hide_valid_artifact(self) -> None:
+        artifact = (event("begin", "artifact", kind="assembled source")
+                    + event("delta", "artifact", text="accepted code")
+                    + event("end", "artifact", finish="stop"))
+        latest = event("begin", "latest", kind="plan") + event("end", "latest", finish="stop")
+        malformed = event("begin", "bad", kind="assembled source", seq=1)
+        source = FakeSource()
+        source.mode("local")
+        source.files["local-live.jsonl"] = artifact + latest + malformed
+        store = RecordingStore()
+        output: list[bytes] = []
+        await self.poll(source, store, [], output.append)
+        self.assertEqual(b"".join(output), artifact + latest + malformed)
+        self.assertEqual([request.request_id for request in store.requests], ["artifact", "latest"])
+        self.assertEqual(store.requests[0].reply, "accepted code")
+
+    async def test_attach_does_not_extend_scan_for_artifact_outside_window(self) -> None:
+        artifact = (event("begin", "artifact", kind="assembled source")
+                    + event("end", "artifact", finish="stop"))
+        history = artifact + b"x" * (_MAX_JSON_SCAN * 2) + b"\n"
+        latest = event("begin", "latest", kind="plan") + event("end", "latest", finish="stop")
+        source = FakeSource()
+        source.mode("local")
+        source.files["local-live.jsonl"] = history + latest
+        store = RecordingStore()
+        output: list[bytes] = []
+        await self.poll(source, store, [], output.append)
+        self.assertEqual(b"".join(output), latest)
+        self.assertEqual([request.request_id for request in store.requests], ["latest"])
+        self.assertGreaterEqual(min(source.offsets), len(history + latest) - _MAX_JSON_SCAN)
+
+    async def test_attach_finds_artifact_inside_large_log_scan_suffix(self) -> None:
+        history = b"x" * (_MAX_JSON_SCAN * 2) + b"\n"
+        artifact = (event("begin", "artifact", kind="assembled source", prompt="世界" * 25000)
+                    + event("delta", "artifact", text="accepted code")
+                    + event("end", "artifact", finish="stop"))
+        latest = event("begin", "latest", kind="plan") + event("end", "latest", finish="stop")
+        source = FakeSource()
+        source.mode("local")
+        source.files["local-live.jsonl"] = history + artifact + latest
+        store = RecordingStore()
+        output: list[bytes] = []
+        await self.poll(source, store, [], output.append)
+        self.assertEqual(b"".join(output), artifact + latest)
+        self.assertEqual([request.request_id for request in store.requests], ["artifact", "latest"])
+        self.assertEqual(store.requests[0].reply, "accepted code")
+        self.assertGreaterEqual(min(source.offsets), len(history + artifact + latest) - _MAX_JSON_SCAN)
+
+    async def test_attach_completed_artifact_stops_in_tail_independent_of_history(self) -> None:
+        transaction = (event("begin", "old") + event("delta", "old", text="x" * 1000)
+                       + event("end", "old", finish="stop"))
+        artifact = (event("begin", "artifact", kind="assembled source")
+                    + event("delta", "artifact", text="accepted code")
+                    + event("end", "artifact", finish="stop"))
+        latest = event("begin", "latest", kind="plan") + event("end", "latest", finish="stop")
+        counts = []
+        for size in (1_400_000, _MAX_JSON_SCAN * 2):
+            with self.subTest(size=size):
+                history = b"".join(
+                    event("begin", f"old-{index}") + event("delta", f"old-{index}", text="x" * 1000)
+                    + event("end", f"old-{index}", finish="stop")
+                    for index in range(size // len(transaction) + 1)
+                )
+                source = FakeSource()
+                source.mode("local")
+                source.files["local-live.jsonl"] = history + artifact + latest
+                store = RecordingStore()
+                output: list[bytes] = []
+                await self.poll(source, store, [], output.append)
+                self.assertEqual(b"".join(output), artifact + latest)
+                self.assertEqual([request.request_id for request in store.requests], ["artifact", "latest"])
+                self.assertEqual(store.requests[0].reply, "accepted code")
+                self.assertGreaterEqual(min(source.offsets), len(history + artifact + latest) - 65536)
+                self.assertEqual(len(source.offsets), 4)
+                self.assertLessEqual(len(source.calls), 20)
+                counts.append(len(source.calls))
+        self.assertEqual(counts[0], counts[1])
+
+    async def test_attach_artifact_resolves_active_delta_before_stopping(self) -> None:
+        for gap in (140000, _MAX_JSON_SCAN + 65536):
+            for sequenced in (False, True):
+                with self.subTest(gap=gap, sequenced=sequenced):
+                    def record(action: str, identity: str, seq: int, **fields: Any) -> bytes:
+                        return event(action, identity, **({"seq": seq} if sequenced else {}), **fields)
+
+                    history = record("begin", "old", 0) + record("end", "old", 1, finish="stop")
+                    active = (record("begin", "A", 0) + record("delta", "A", 1, text="started")
+                              + (b"x" * 1000 + b"\n") * (gap // 1001 + 1))
+                    artifact = (record("begin", "artifact", 0, kind="assembled source")
+                                + record("delta", "artifact", 1, text="accepted code")
+                                + record("end", "artifact", 2, finish="stop"))
+                    latest = (record("begin", "B", 0) + record("delta", "A", 2, text=" continued")
+                              + record("end", "B", 1, finish="stop"))
+                    source = FakeSource()
+                    source.mode("local")
+                    source.files["local-live.jsonl"] = history + active + artifact + latest
+                    store = RecordingStore()
+                    output: list[bytes] = []
+                    tail = record("delta", "A", 3, text=" done") + record("end", "A", 4, finish="stop")
+
+                    def append() -> None:
+                        source.files["local-live.jsonl"] = history + active + artifact + latest + tail
+
+                    await self.poll(source, store, [append], output.append)
+                    self.assertEqual(b"".join(output), active + artifact + latest + tail)
+                    self.assertEqual([request.request_id for request in store.requests], ["A", "artifact", "B"])
+                    self.assertEqual(store.requests[0].reply, "started continued done")
+                    self.assertTrue(all(request.finish == "stop" for request in store.requests))
+
+    async def test_attach_ignores_invalid_delta_dependencies_and_completed_orphans(self) -> None:
+        malformed = [
+            event("delta", "missing", text="x", channel="invalid"),
+            event("delta", "missing", text=None),
+            event("delta", "missing", text="x", seq=True),
+            event("delta", "missing", text="x", seq=-1),
+            event("delta", "missing", text="x", seq=10**18 + 1),
+            event("delta", " ", text="x"),
+            event("delta", "x" * (MAX_MARKER_CHARS + 1), text="x"),
+            event("end", "completed", finish="stop"),
+            event("delta", "completed", text="ignored after end"),
+        ]
+        history = b"x" * 140000 + b"\n"
+        artifact = (event("begin", "artifact", kind="assembled source")
+                    + event("delta", "artifact", text="accepted code")
+                    + event("end", "artifact", finish="stop"))
+        for trailing in malformed:
+            with self.subTest(trailing=trailing[:100]):
+                source = FakeSource()
+                source.mode("local")
+                suffix = artifact + trailing
+                if b'"id": "completed"' in trailing:
+                    suffix = (event("delta", "completed", text="finished earlier")
+                              + event("end", "completed", finish="stop") + suffix)
+                source.files["local-live.jsonl"] = history + suffix
+                store = RecordingStore()
+                await self.poll(source, store, [])
+                self.assertEqual([request.request_id for request in store.requests], ["artifact"])
+                self.assertEqual(store.requests[0].reply, "accepted code")
+                self.assertGreaterEqual(min(source.offsets), len(history + suffix) - 65536)
+                self.assertEqual(len(source.offsets), 4)
+
+    async def test_attach_pending_or_torn_artifact_keeps_completed_source(self) -> None:
+        artifact = (event("begin", "artifact", kind="assembled source")
+                    + event("delta", "artifact", text="accepted code")
+                    + event("end", "artifact", finish="stop"))
+        pending = event("begin", "pending", kind="assembled source")
+        for trailing in (pending, pending + event("delta", "pending", text="unfinished"),
+                         pending + event("end", "pending", finish="stop").rstrip(b"\n"),
+                         pending[:len(pending) // 2]):
+            with self.subTest(trailing=trailing):
+                source = FakeSource()
+                source.mode("local")
+                history = b"x" * 140000 + b"\n"
+                source.files["local-live.jsonl"] = history + artifact + trailing
+                store = RecordingStore()
+                output: list[bytes] = []
+                await self.poll(source, store, [], output.append)
+                self.assertTrue(b"".join(output).startswith(artifact))
+                self.assertEqual(store.requests[0].request_id, "artifact")
+                self.assertEqual(store.requests[0].reply, "accepted code")
+                self.assertEqual(store.requests[0].finish, "stop")
+                self.assertEqual(len(source.offsets), 4)
+
+    async def test_tail_early_stop_still_rejects_rotation_and_mode_switch(self) -> None:
+        artifact = (event("begin", "artifact", kind="assembled source")
+                    + event("delta", "artifact", text="accepted code")
+                    + event("end", "artifact", finish="stop"))
+        replacement = event("begin", "replacement", source="server", prompt="x" * 1000)
+        for change in ("inode", "content", "mode"):
+            with self.subTest(change=change):
+                source = FakeSource()
+                source.mode("local")
+                source.files["local-live.jsonl"] = b"x" * 140000 + b"\n" + artifact
+                store = RecordingStore()
+                output: list[bytes] = []
+
+                def replace(offset: int, count: int) -> None:
+                    source.on_read = None
+                    if change == "mode":
+                        source.files["server-live.jsonl"] = replacement
+                        source.mode("server")
+                    else:
+                        source.files["local-live.jsonl"] = b"y" * 140000 + b"\n" + replacement
+                        if change == "inode":
+                            source.inode += 1
+
+                source.on_read = replace
+                await self.poll(source, store, [lambda: None], output.append)
+                expected = replacement if change == "mode" else b"y" * 140000 + b"\n" + replacement
+                self.assertEqual(b"".join(output), expected)
+                self.assertEqual([request.request_id for request in store.requests], ["replacement"])
+                self.assertEqual(store.restarts, 1)
+
+    async def test_attach_publishes_connection_before_awaiting_scan(self) -> None:
+        source = FakeSource()
+        source.mode("local")
+        source.files["local-live.jsonl"] = event("begin", "latest")
+        store = RecordingStore()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        scan = source._json_start_offset
+
+        async def delayed_scan(*args: Any) -> int:
+            entered.set()
+            await release.wait()
+            return await scan(*args)
+
+        with patch.object(source, "_json_start_offset", delayed_scan):
+            task = asyncio.create_task(source.run(store))
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                self.assertEqual(store.connection,
+                                 "Connected; locating latest request; mode=local, log=local-live.jsonl")
+                self.assertGreater(store.revision, 0)
+                self.assertEqual(store.feeds, [])
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
     async def test_latest_begin_crosses_chunk_boundary(self) -> None:
-        first = event("begin", "first")
+        first = event("begin", "first") + event("end", "first", finish="stop")
         last = event("begin", "last", prompt="世界" * 25000)
         source = FakeSource()
         source.mode("server")
@@ -558,14 +912,88 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(padding=padding):
                 source = FakeSource()
                 source.mode("local")
-                first = event("begin", "old", prompt="x" * padding)
+                first = event("begin", "old", prompt="x" * padding) + event("end", "old", finish="stop")
                 last = event("begin", "new")
                 suffix = b'{"event":"begin","id":[]}\n{"event":"begin","id":"pending"}'
                 source.files["local-live.jsonl"] = first + last + suffix
                 store = RecordingStore()
                 output: list[bytes] = []
                 await self.poll(source, store, [], output.append)
-                self.assertEqual(b"".join(output), last + suffix)
+                self.assertEqual(b"".join(output), last + suffix.split(b"\n")[0] + b"\n")
+
+    async def test_latest_begin_matches_parser_validation(self) -> None:
+        invalid = [
+            event("begin", " "), event("begin", "x" * (MAX_MARKER_CHARS + 1)),
+            event("begin", "bad", seq=True), event("begin", "bad", seq=-1),
+            event("begin", "bad", seq=1), event("begin", "bad", seq=10**18 + 1),
+            event("begin", "bad", source="unknown"),
+            b'{"event":"begin","id":"missing"}\n',
+        ]
+        invalid.extend(event("begin", "bad", **{field: None})
+                       for field in ("kind", "model", "turn", "time", "prompt"))
+        for trailing in invalid:
+            with self.subTest(trailing=trailing[:100]):
+                source = FakeSource()
+                source.mode("local")
+                old = event("begin", "old") + event("end", "old", finish="stop")
+                latest = event("begin", "latest", seq=0) + event("delta", "latest", text="世界", seq=1)
+                source.files["local-live.jsonl"] = old + latest + trailing
+                store = RecordingStore()
+                output: list[bytes] = []
+                await self.poll(source, store, [], output.append)
+                self.assertEqual(b"".join(output), latest + trailing)
+                self.assertEqual([request.request_id for request in store.requests], ["latest"])
+                self.assertEqual(store.requests[0].reply, "世界")
+
+    async def test_attach_retains_active_concurrent_requests_not_finished_history(self) -> None:
+        for sequenced in (False, True):
+            for ended in (None, "A", "B"):
+                for all_requests in (False, True):
+                    with self.subTest(sequenced=sequenced, ended=ended, all_requests=all_requests):
+                        def record(kind: str, identity: str, seq: int, **fields: Any) -> bytes:
+                            return event(kind, identity, **({"seq": seq} if sequenced else {}), **fields)
+
+                        old = record("begin", "old", 0) + record("end", "old", 1, finish="stop")
+                        active = (record("begin", "A", 0, prompt="世界" * 25000)
+                                  + record("delta", "A", 1, text="A first")
+                                  + record("begin", "B", 0)
+                                  + record("delta", "B", 1, text="B first"))
+                        if ended is not None:
+                            active += record("end", ended, 2, finish="stop")
+                        source = FakeSource(all_requests=all_requests)
+                        source.mode("local")
+                        source.files["local-live.jsonl"] = old + active
+                        store = RecordingStore()
+                        output: list[bytes] = []
+
+                        def append() -> None:
+                            tail = b"".join(record("delta", identity, 2, text=" 世界")
+                                            + record("end", identity, 3, finish="stop")
+                                            for identity in ("A", "B") if identity != ended)
+                            source.files["local-live.jsonl"] = old + active + tail
+
+                        await self.poll(source, store, [append], output.append)
+                        retained = ["B"] if ended == "A" and not all_requests else ["A", "B"]
+                        self.assertEqual([request.request_id for request in store.requests],
+                                         (["old"] if all_requests else []) + retained)
+                        self.assertEqual([request.reply for request in store.requests[-len(retained):]],
+                                         [identity + " first" + (" 世界" if identity != ended else "")
+                                          for identity in retained])
+                        self.assertTrue(all(request.finish == "stop" for request in store.requests))
+                        self.assertEqual(b"".join(output), b"".join(store.feeds))
+
+    async def test_legacy_partial_upgrade_only_adds_newline_at_boundary(self) -> None:
+        for complete in (False, True):
+            with self.subTest(complete=complete):
+                raw = LOCAL if complete else LOCAL.rstrip(b"\r\n")
+                source = FakeSource(raw)
+                begin = event("begin", "cloud-1", source="cloud")
+                source.files["cloud-live.jsonl"] = begin
+                store = RecordingStore()
+                output: list[bytes] = []
+                await self.poll(source, store, [lambda: source.mode("deepseek")], output.append)
+                self.assertEqual(b"".join(output), raw + (b"" if complete else b"\n") + begin)
+                self.assertEqual(store.feeds, [raw, begin])
 
     def test_pending_cap_drop_through_newline_and_exact_limit(self) -> None:
         bookmark = _Bookmark()
@@ -608,7 +1036,7 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(store.restarts, 2)
 
     async def test_backward_scan_caps_suffix_and_keeps_byte_offsets(self) -> None:
-        first = event("begin", "old")
+        first = event("begin", "old") + event("end", "old", finish="stop")
         last = event("begin", "latest", prompt="世界")
         giant = b"x" * (_MAX_JSON_LINE * 8)
         for complete in (False, True):
@@ -628,7 +1056,70 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     tracemalloc.stop()
                 self.assertEqual(offset, len(first))
+                self.assertLess(min(source.offsets), snapshot.size - _MAX_JSON_SCAN)
                 self.assertLess(peak, _MAX_JSON_LINE * 5)
+
+    async def test_attach_finds_active_begin_beyond_scan_window(self) -> None:
+        for invalid_begin in (False, True):
+            with self.subTest(invalid_begin=invalid_begin):
+                source = FakeSource()
+                source.mode("local")
+                history = event("begin", "old") + event("end", "old", finish="stop")
+                begin = event("begin", "active")
+                delta = event("delta", "active", text="x" * 60000)
+                backlog = begin + delta * (_MAX_JSON_SCAN // len(delta) + 2)
+                if invalid_begin:
+                    backlog += event("begin", "invalid", source="unknown")
+                self.assertGreater(len(backlog), _MAX_JSON_SCAN)
+                source.files["local-live.jsonl"] = history + backlog
+                store = RecordingStore()
+                output: list[bytes] = []
+
+                def append() -> None:
+                    source.files["local-live.jsonl"] = (history + backlog
+                        + event("end", "active", finish="stop", output_tokens=42))
+
+                await self.poll(source, store, [append], output.append)
+                self.assertEqual([request.request_id for request in store.requests], ["active"])
+                self.assertTrue(store.requests[0].reply.startswith("x" * 60000))
+                self.assertEqual(store.requests[0].finish, "stop")
+                self.assertEqual(store.requests[0].output_tokens, 42)
+                self.assertEqual(b"".join(output), backlog
+                                 + event("end", "active", finish="stop", output_tokens=42))
+                self.assertEqual(b"".join(output), b"".join(store.feeds))
+                self.assertLess(min(source.offsets), len(history + backlog) - _MAX_JSON_SCAN)
+
+    async def test_large_log_attach_is_bounded_with_valid_concurrent_tail(self) -> None:
+        source = FakeSource()
+        source.mode("local")
+        history = (event("begin", "old") + event("end", "old", finish="stop")
+                   + b"x" * (_MAX_JSON_SCAN * 2) + b"\n")
+        active = (event("begin", "A", prompt="世界" * 25000)
+                  + event("begin", "B") + event("end", "B", finish="stop")
+                  + event("delta", "A", text="still active"))
+        source.files["local-live.jsonl"] = history + active
+        store = RecordingStore()
+        output: list[bytes] = []
+        await self.poll(source, store, [], output.append)
+        self.assertEqual(b"".join(output), active)
+        self.assertEqual([request.request_id for request in store.requests], ["A", "B"])
+        self.assertEqual(store.requests[0].reply, "still active")
+        self.assertGreaterEqual(min(source.offsets), len(history + active) - _MAX_JSON_SCAN)
+        self.assertLess(len(source.offsets), 220)
+
+    async def test_backward_scan_accepts_begin_at_exact_line_limit(self) -> None:
+        source = FakeSource()
+        source.mode("local")
+        first = event("begin", "old") + event("end", "old", finish="stop")
+        blank = event("begin", "latest", prompt="")
+        latest = event("begin", "latest", prompt="x" * (_MAX_JSON_LINE - len(blank) + 1))
+        self.assertEqual(len(latest), _MAX_JSON_LINE + 1)
+        source.files["local-live.jsonl"] = first + latest + event("end", "latest", finish="stop")
+        selected = await source._selection()
+        snapshot = await source._stat(selected.log)
+        if snapshot is None:
+            raise AssertionError("missing fixture")
+        self.assertEqual(await source._json_start_offset(snapshot, selected), len(first))
 
     async def test_backward_scan_skips_oversized_begin_and_deep_json(self) -> None:
         source = FakeSource()
@@ -713,33 +1204,63 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(source.calls), 2)
 
     async def test_switch_bookmarks_no_duplicate_or_partial_crossfile_bytes(self) -> None:
-        begin = event("begin", "local-1")
-        delta = event("delta", "local-1", text="世界")
-        split = delta.index("世".encode()) + 1
-        cloud = event("begin", "cloud-1")
-        server = event("begin", "server-1")
-        source = FakeSource()
-        source.mode("local")
-        source.files.update({
-            "local-live.jsonl": begin + delta[:split],
-            "cloud-live.jsonl": cloud,
-            "server-live.jsonl": server,
-        })
-        store = RecordingStore()
-        output: list[bytes] = []
+        for sequenced in (False, True):
+            for all_requests in (False, True):
+                with self.subTest(sequenced=sequenced, all_requests=all_requests):
+                    def record(kind: str, identity: str, seq: int, **fields: Any) -> bytes:
+                        return event(kind, identity, **({"seq": seq} if sequenced else {}), **fields)
 
-        def append_and_return() -> None:
-            source.files["local-live.jsonl"] = begin + delta
-            source.mode("local")
+                    begin = record("begin", "local-1", 0, source="local")
+                    delta = record("delta", "local-1", 1, text="世界")
+                    end = record("end", "local-1", 2, finish="stop")
+                    split = delta.index("世".encode()) + 1
+                    cloud = (record("begin", "cloud-1", 0, source="cloud")
+                             + record("delta", "cloud-1", 1, text="café")
+                             + record("end", "cloud-1", 2, finish="stop"))
+                    server = (record("begin", "server-1", 0, source="server")
+                              + record("delta", "server-1", 1, text="server 世界")
+                              + record("end", "server-1", 2, finish="stop"))
+                    source = FakeSource(all_requests=all_requests)
+                    source.mode("local")
+                    source.files.update({
+                        "local-live.jsonl": begin + delta[:split],
+                        "cloud-live.jsonl": cloud,
+                        "server-live.jsonl": server,
+                    })
+                    store = RecordingStore()
+                    output: list[bytes] = []
 
-        await self.poll(source, store, [
-            lambda: source.mode("deepseek"), lambda: source.mode("server"),
-            append_and_return, lambda: source.mode("deepseek"), lambda: source.mode("local"),
-        ], output.append)
-        self.assertEqual(store.feeds, [begin, cloud, server, delta])
-        self.assertEqual(store.restarts, 5)
-        self.assertEqual(b"".join(output), begin + delta[:split] + b"\n" + cloud + server + delta[split:])
-        self.assertEqual(b"".join(store.feeds).count(begin), 1)
+                    def append_and_return() -> None:
+                        source.files["local-live.jsonl"] = begin + delta + end
+                        source.mode("local")
+
+                    await self.poll(source, store, [
+                        lambda: source.mode("deepseek"), lambda: source.mode("server"),
+                        append_and_return, lambda: source.mode("deepseek"), lambda: source.mode("local"),
+                    ], output.append)
+                    self.assertEqual(store.feeds, [begin, cloud, server, delta + end])
+                    self.assertEqual(store.restarts, 5)
+                    capture = b"".join(output)
+                    self.assertEqual(capture, begin + cloud + server + delta + end)
+                    self.assertEqual(output, store.feeds)
+                    self.assertEqual(capture.count(begin), 1)
+                    store.end_stream()
+                    for size in (1, len(capture)):
+                        replay = LiveStore()
+                        for offset in range(0, len(capture), size):
+                            replay.feed(capture[offset:offset + size])
+                        replay.end_stream()
+                        for live, saved in zip(store.requests, replay.requests, strict=True):
+                            for field in dataclasses.fields(live):
+                                if field.name.startswith("_") or field.name in (
+                                    "observed_at", "first_output_at", "ended_at",
+                                ):
+                                    continue
+                                self.assertEqual(getattr(live, field.name), getattr(saved, field.name), field.name)
+                        self.assertEqual([request.reply for request in replay.requests],
+                                         ["世界", "café", "server 世界"])
+                        self.assertEqual([request.source for request in replay.requests],
+                                         ["local", "cloud", "server"])
 
     async def test_marker_checks_interrupt_large_backlog_between_chunks(self) -> None:
         source = FakeSource(all_requests=True)
@@ -756,7 +1277,7 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
                 source.mode("deepseek")
 
         await self.poll(source, store, [], switch)
-        self.assertEqual(output, [local[:65536], b"\n", cloud])
+        self.assertEqual(output, [event("begin", "local-1"), cloud])
         self.assertEqual(store.feeds, [event("begin", "local-1"), cloud])
         self.assertEqual(store.restarts, 1)
 

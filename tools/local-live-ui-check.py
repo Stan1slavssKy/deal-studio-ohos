@@ -46,12 +46,277 @@ def json_begin(identity: str = "live-cloud-1", source: str = "cloud") -> bytes:
     )
 
 
+def assembled_source(identity: str, source: str, code: str, complete: bool = True) -> bytes:
+    data = (
+        json_event(identity, "begin", source=source, kind="assembled source", time="10:00:01",
+                   model="", turn="", prompt="")
+        + json_event(identity, "delta", channel="content", text=code)
+    )
+    return data + json_event(identity, "end", finish="stop") if complete else data
+
+
 class InterfaceTests(unittest.IsolatedAsyncioTestCase):
     def app(self, data: bytes | None = None):
         store = LiveStore()
         store.feed(data if data is not None else fixture())
         args = argparse.Namespace(replay=None, hdc=None, all=False)
-        return LiveApp(args, store)
+        app = LiveApp(args, store)
+        app.view = "reply"
+        return app
+
+    async def test_true_default_code_explains_missing_artifact_not_json_or_patch(self) -> None:
+        from textual.widgets import Static, Tab, Tabs
+
+        payloads = ('{"code":"function view() { return 1; }"}',
+                    '<<<<<<< SEARCH\nreturn 1;\n=======\nreturn 2;\n>>>>>>> REPLACE')
+        for payload in payloads:
+            store = LiveStore()
+            store.feed(json_begin() + json_event("live-cloud-1", "delta", channel="content", text=payload))
+            app = LiveApp(argparse.Namespace(replay=None, hdc=None, all=False), store)
+            self.assertEqual(app.view, "code")
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause()
+                self.assertEqual(app.view, "code")
+                self.assertEqual(app.query_one("#tabs", Tabs).active, "code")
+                self.assertEqual(app.query_one("#tabs", Tabs).query(Tab).first().id, "code")
+                text = cast(Text, app.query_one("#body", Static).content)
+                self.assertIn("No assembled source recorded yet. Generate or refine", text.plain)
+                self.assertIn("updated phone", text.plain)
+                self.assertNotIn(payload, text.plain)
+                self.assertFalse(text.spans)
+                await pilot.press("1")
+                await pilot.pause()
+                self.assertEqual(app.view, "reply")
+                self.assertEqual(cast(Text, app.query_one("#body", Static).content).plain, payload)
+                await pilot.press("7")
+                await pilot.pause()
+                self.assertEqual(app.view, "code")
+                self.assertIn("No assembled source", cast(Text, app.query_one("#body", Static).content).plain)
+
+    async def test_final_source_autoselection_displays_real_raw_compiled_program(self) -> None:
+        from textual.widgets import Static, Tabs
+
+        source = (Path(__file__).resolve().parents[1] / "docs/examples/shanghai-layover.vera").read_text()
+        store = LiveStore()
+        store.feed(json_begin() + json_event("live-cloud-1", "delta", channel="content", text='{"parts":[]}'))
+        app = LiveApp(argparse.Namespace(replay=None, hdc=None, all=False), store)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause()
+            store.feed(assembled_source("source-cloud-1", "cloud", source))
+            app.tick()
+            await self.wait_for_ui_settled(app)
+            self.assertEqual(app.selected, 2)
+            self.assertEqual(app.request().kind, "assembled source")
+            self.assertEqual(app.view, "code")
+            self.assertEqual(app.query_one("#tabs", Tabs).active, "code")
+            text = cast(Text, app.query_one("#body", Static).content)
+            self.assertEqual(text.plain, source)
+            self.assertTrue(text.spans)
+            self.assertEqual(app._syntax_context[4], "program")
+            self.assertIsNone(app.request().model)
+            self.assertEqual(app.request().prompt, "")
+            self.assertIsNone(app.request().output_tokens)
+            title = cast(Text, app.query_one("#request-title", Static).content).plain
+            self.assertIn("final source marker", title)
+            self.assertNotIn("model not recorded", title)
+            metrics = str(app.query_one("#metrics", Static).content)
+            self.assertIn("FINAL SOURCE MARKER", metrics)
+            self.assertNotIn("OUT", metrics)
+            self.assertNotIn("tok/s", metrics)
+            self.assertNotIn("generation in progress", str(app.query_one("#notice", Static).content))
+            self.assert_line_numbers(app)
+            await pilot.press("4")
+            await pilot.pause()
+            metrics = cast(Text, app.query_one("#body", Static).content).plain
+            self.assertIn("not a model request", metrics)
+            self.assertNotIn("Input tokens:", metrics)
+            await pilot.press("1")
+            await self.wait_for_ui_settled(app)
+            self.assertEqual(cast(Text, app.query_one("#body", Static).content).plain, source)
+            self.assertTrue(cast(Text, app.query_one("#body", Static).content).spans)
+            await pilot.press("[")
+            await pilot.pause()
+            self.assertEqual(app.selected, 1)
+            self.assertEqual(cast(Text, app.query_one("#body", Static).content).plain, '{"parts":[]}')
+            await pilot.press("7")
+            await pilot.pause()
+            self.assertIn("No assembled source", cast(Text, app.query_one("#body", Static).content).plain)
+
+    async def test_code_source_and_sequence_isolation_with_held_selection(self) -> None:
+        from textual.widgets import Static
+
+        app = self.app(b"")
+        app.view = "code"
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            for provider in ("cloud", "local", "server"):
+                identity = f"model-{provider}-1"
+                app.store.feed(json_begin(identity, provider))
+                app.tick()
+                await pilot.pause()
+                self.assertIn("No assembled source", cast(Text, app.query_one("#body", Static).content).plain)
+                before = app.selected
+                first = f'function {provider}_first() {{ return "世界"; }}'
+                app.store.feed(assembled_source(f"source-{provider}-1", provider, first))
+                app.tick()
+                await pilot.pause()
+                artifact_sequence = app.selected
+                self.assertEqual(cast(Text, app.query_one("#body", Static).content).plain, first)
+                app.store.feed(json_begin(f"model-{provider}-2", provider))
+                app.tick()
+                await pilot.pause()
+                self.assertEqual(cast(Text, app.query_one("#body", Static).content).plain, first)
+                self.assertIn("last accepted source; generation in progress",
+                              str(app.query_one("#notice", Static).content))
+                held = app.selected
+                app.hold_output()
+                second = f'function {provider}_second() {{ return 2; }}'
+                app.store.feed(assembled_source(f"source-{provider}-2", provider, second))
+                app.store.set_connection(f"Connected; mode={provider}")
+                app.tick()
+                await pilot.pause()
+                self.assertEqual(app.selected, held)
+                self.assertEqual(cast(Text, app.query_one("#body", Static).content).plain, first)
+                app.select_option(str(before))
+                await pilot.pause()
+                self.assertIn("No assembled source", cast(Text, app.query_one("#body", Static).content).plain)
+                app.select_option(str(artifact_sequence))
+                await pilot.pause()
+                self.assertEqual(cast(Text, app.query_one("#body", Static).content).plain, first)
+                self.assertNotIn("generation in progress", str(app.query_one("#notice", Static).content))
+                await pilot.press("f")
+                await pilot.pause()
+                self.assertEqual(cast(Text, app.query_one("#body", Static).content).plain, second)
+                self.assertTrue(app.following)
+            app.store.feed(json_event("not-an-artifact", "begin", source="server", kind="Assembled source",
+                                      model="", turn="", time="10:00:02", prompt=""))
+            app.store.feed(json_event("not-an-artifact", "delta", channel="content", text="not final source"))
+            app.tick()
+            await pilot.pause()
+            self.assertEqual(cast(Text, app.query_one("#body", Static).content).plain, second)
+
+    async def test_code_stream_search_unicode_resize_themes_and_hold(self) -> None:
+        from textual.selection import SELECT_ALL
+        from textual.widgets import Input, Static
+
+        identity = "source-local-1"
+        raw = '\x1b[31mimport * as ui from "std/ui"\x1b[0m\n' + '\n'.join(
+            f'function row_{i}() {{\n\treturn ui.Text("世界 é 𐐀 row {i} [bold] ' + '長い ' * 12 + '");\n}'
+            for i in range(40)
+        )
+        app = self.app(assembled_source(identity, "local", raw, complete=False))
+        app.view = "code"
+        async with app.run_test(size=(140, 40)) as pilot:
+            await self.wait_for_ui_settled(app)
+            body = app.query_one("#body", Static)
+            pane = app.query_one("#content-scroll")
+            expected = sanitize(raw).expandtabs(4)
+            self.assertEqual(cast(Text, body.content).plain, expected)
+            self.assertTrue(cast(Text, body.content).spans)
+            self.assertEqual(app._syntax_context[4], "program")
+            self.assertIn("final source marker", cast(Text, app.query_one("#request-title", Static).content).plain)
+            self.assertNotIn("on-device model", cast(Text, app.query_one("#request-title", Static).content).plain)
+            for width, height in ((80, 28), (40, 20), (24, 12), (140, 40)):
+                await pilot.resize_terminal(width, height)
+                await self.wait_for_ui_settled(app)
+                self.assertEqual(cast(Text, body.content).plain, expected)
+                self.assert_line_numbers(app)
+                self.assertLessEqual(pane.region.right, width)
+                self.assertAlmostEqual(pane.scroll_y, pane.max_scroll_y, delta=1)
+            await pilot.press("/")
+            app.query_one("#search", Input).value = "row 25"
+            await pilot.pause()
+            await pilot.press("enter", "escape")
+            await self.wait_for_ui_settled(app)
+            self.assertFalse(app.following)
+            scroll = pane.scroll_y
+            self.assertGreater(scroll, 0)
+            app.screen.selections = {body: SELECT_ALL}
+            for dark in (False, True):
+                await pilot.press("t")
+                await self.wait_for_ui_settled(app)
+                self.assert_theme_colors(app, dark)
+                self.assertEqual(cast(Text, body.content).plain, expected)
+                self.assertIn(syntax_color("keyword", dark=dark), [str(span.style) for span in cast(Text, body.content).spans])
+                self.assertEqual(str(cast(Text, body.content).spans[-1].style), app.search_style)
+                self.assertEqual(app.screen.get_selected_text(), expected.rstrip("\n"))
+                self.assertEqual(pane.scroll_y, scroll)
+                self.assert_line_numbers(app)
+            await pilot.press("s")
+            await self.wait_for_ui_settled(app)
+            self.assertTrue(all(str(span.style) == app.search_style for span in cast(Text, body.content).spans))
+            await pilot.press("s")
+            pane.scroll_home(animate=False)
+            app.store.feed(json_event(identity, "delta", channel="content", text='\nfunction next() { return false; }'))
+            app.tick()
+            await self.wait_for_ui_settled(app)
+            self.assertEqual(pane.scroll_y, 0)
+            self.assertTrue(cast(Text, body.content).plain.endswith('function next() { return false; }'))
+            app.store.feed(json_event(identity, "end", finish="stop"))
+            app.tick()
+            await pilot.press("f")
+            await self.wait_for_ui_settled(app)
+            self.assertAlmostEqual(pane.scroll_y, pane.max_scroll_y, delta=1)
+            self.assert_line_numbers(app)
+
+    async def test_code_artifact_revision_invalidates_worker_with_same_selected_request(self) -> None:
+        from unittest.mock import patch
+
+        from local_live_syntax import reply_text
+        from textual.widgets import Static
+
+        original = 'function first() { return 1; }\n' + ' ' * 9000
+        app = self.app(assembled_source("source-cloud-1", "cloud", original, complete=False) + json_begin())
+        app.view = "code"
+        jobs: asyncio.Queue[asyncio.Future[None]] = asyncio.Queue()
+        calls: list[tuple[str, str, bool]] = []
+
+        async def delayed_render(function, clean, kind, dark):
+            calls.append((clean, kind, dark))
+            release = asyncio.get_running_loop().create_future()
+            jobs.put_nowait(release)
+            await release
+            return function(clean, kind, dark)
+
+        with patch.object(RENDER.asyncio, "to_thread", side_effect=delayed_render):
+            async with app.run_test(size=(100, 30)) as pilot:
+                release = await asyncio.wait_for(jobs.get(), 5)
+                body = app.query_one("#body", Static)
+                selected = app.selected
+                artifact = app.code_artifact(app.request())
+                self.assertEqual(app.request().kind, "program rewrite")
+                replacement = 'function accepted() { return "世界"; }\n' + ' ' * 9000
+                artifact.reply = replacement
+                app.store.revision += 1
+                app.tick()
+                self.assertEqual(app.selected, selected)
+                self.assertEqual(cast(Text, body.content).plain, replacement)
+                release.set_result(None)
+                release = await asyncio.wait_for(jobs.get(), 5)
+                self.assertFalse(cast(Text, body.content).spans)
+                release.set_result(None)
+                await asyncio.wait_for(app._syntax_task, 5)
+                self.assertEqual(cast(Text, body.content).spans, reply_text(replacement, "program").spans)
+                app.store.feed(json_event("source-cloud-1", "delta", channel="content", text="\nreturn true;"))
+                app.tick()
+                release = await asyncio.wait_for(jobs.get(), 5)
+                self.assertEqual(app.selected, selected)
+                self.assertTrue(cast(Text, body.content).plain.endswith("return true;"))
+                self.assertTrue(cast(Text, body.content).spans)
+                await pilot.press("t")
+                release.set_result(None)
+                release = await asyncio.wait_for(jobs.get(), 5)
+                self.assertFalse(cast(Text, body.content).spans)
+                release.set_result(None)
+                await asyncio.wait_for(app._syntax_task, 5)
+                latest = sanitize(artifact.reply).expandtabs(4)
+                self.assertEqual(cast(Text, body.content).spans, reply_text(latest, "program", False).spans)
+                self.assertTrue(all(kind == "program" for _, kind, _ in calls))
+                self.assertEqual([dark for _, _, dark in calls], [True, True, True, False])
+                await pilot.press("1")
+                await pilot.pause()
+                self.assertEqual(cast(Text, body.content).plain, "Waiting for output…")
+                self.assertFalse(cast(Text, body.content).spans)
 
     async def test_resize_reflows_and_keeps_text(self) -> None:
         from textual.widgets import Static
@@ -382,6 +647,35 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(cast(Text, body.content).spans)
                 self.assertEqual(cast(Text, body.content).plain, app.request().reply)
 
+    async def wait_for_ui_settled(self, app) -> None:
+        async def settle() -> None:
+            widgets = [app.query_one(selector) for selector in (
+                "#body", "#line-numbers", "#source-row", "#content-scroll",
+            )]
+            previous = None
+            while True:
+                worker = app._syntax_task
+                if worker is not None:
+                    await asyncio.shield(worker)
+                await asyncio.gather(app.wait_for_refresh(), *(widget.wait_for_refresh() for widget in widgets))
+                await app.screen.wait_for_refresh()
+                current = (
+                    app._body_key, app._line_number_key,
+                    tuple((widget.region, widget.virtual_size) for widget in widgets),
+                    tuple(widget.visual for widget in widgets[:2]),
+                )
+                if (
+                    current == previous
+                    and app._syntax_task is worker
+                    and app._syntax_pending is None
+                    and not any(widget._layout_required or widget._scroll_required or widget._repaint_required
+                                for widget in [app.screen, *widgets])
+                ):
+                    return
+                previous = current
+
+        await asyncio.wait_for(settle(), 10)
+
     def assert_line_numbers(self, app) -> None:
         from textual.content import Content
         from textual.style import Style
@@ -440,14 +734,16 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
 
         app = self.app("======== request 1 · program rewrite · first · 10:00:00\n--- reply:\nfirst".encode())
         async with app.run_test(size=(80, 28)) as pilot:
-            await pilot.pause()
-            for source in ("", "first\n", "first\n\n", "世界 e\u0301 𐐀 " * 30 + "\n\nlast", "\n" * 8, "\n" * 9, "\n" * 99):
+            await self.wait_for_ui_settled(app)
+            for source in (
+                "", "first\n", "first\n\n", "世界 e\u0301 𐐀 " * 30 + "\n\nlast", "\n" * 8, "\n" * 9, "\n" * 99,
+                'function view() { return 1; }\n' + "x" * 8200 + "\n" * 99, "\n" * 9, "\n" * 99,
+            ):
                 with self.subTest(source=source):
                     app.request().reply = source
                     app.store.revision += 1
                     app.tick()
-                    await pilot.pause()
-                    await app.screen.wait_for_refresh()
+                    await self.wait_for_ui_settled(app)
                     self.assert_line_numbers(app)
                     gutter = app.query_one("#line-numbers", Static)
                     visible = cast(Text, app.query_one("#body", Static).content).plain
@@ -457,12 +753,12 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             pane.scroll_home(animate=False)
             app.store.feed("partial кириллица".encode())
             app.tick()
-            await pilot.pause()
+            await self.wait_for_ui_settled(app)
             self.assert_line_numbers(app)
             self.assertEqual(pane.scroll_y, 0)
             self.assertTrue(cast(Text, app.query_one("#body", Static).content).plain.endswith("partial кириллица"))
             await pilot.press("f")
-            await pilot.pause()
+            await self.wait_for_ui_settled(app)
             self.assertAlmostEqual(pane.scroll_y, pane.max_scroll_y, delta=1)
 
     async def test_line_numbers_do_not_enter_selection_or_search(self) -> None:
@@ -551,7 +847,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(args.theme, "dark" if dark else "light")
                 args.hdc = None
                 store = LiveStore()
-                store.feed(('======== request 1 · program rewrite · first · 10:00:00\n--- reply:\n' + source).encode())
+                store.feed(assembled_source("source-cloud-1", "cloud", source))
                 app = LiveApp(args, store)
                 async with app.run_test(size=(140, 40)) as pilot:
                     await pilot.pause()

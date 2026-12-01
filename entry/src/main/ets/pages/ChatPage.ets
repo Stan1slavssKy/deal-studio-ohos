@@ -6,6 +6,7 @@ import { syntaxBackground } from '../vera/VeraSyntax'
 import { loadRawfileText } from '../vera/LlamaEngine'
 import { logMark, logStep, initTrace } from '../vera/VeraTiming'
 import { settings } from '../vera/SettingsStore'
+import { generationMonitor } from '../vera/GenerationMonitor'
 import { consent } from '../vera/VeraConsentStore'
 import { describeCatalogForPrompt } from '../vera/VeraUiCatalog'
 import { ensureCapabilities } from '../vera/VeraCapabilities'
@@ -1080,9 +1081,11 @@ export struct ChatPage {
     this.buildQueue = this.buildQueue.catch((_e: Error): void => {}).then(async (): Promise<void> => {
       let startedAt = 0
       let sawPreview = false
+      let generationMode = ''
       try {
         // A run can be cancelled while it waits behind another widget build.
         if (!this.isRunActive(run) || msg.appState === APP_FAILED) { return }
+        generationMode = settings.getMode()
         startedAt = Date.now()
         logMark('widget-build-start')
         await this.loadResources(run.pageGeneration)
@@ -1161,6 +1164,9 @@ export struct ChatPage {
       } finally {
         try {
           if (startedAt > 0 && this.isRunActive(run)) {
+            if (msg.appState === APP_READY) {
+              generationMonitor.publishSource(msg.source, generationMode, settings.getApiKey())
+            }
             msg.widgetMs = Date.now() - startedAt
             // After appState: the renderer has already been handed the finished program.
             msg.previewVbc2 = ''

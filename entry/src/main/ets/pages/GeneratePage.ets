@@ -68,7 +68,7 @@ import { ToolCall, ToolTotal, toolCalls, resetToolLog, toolTotals, toolMs } from
 import { ServiceNote, serviceNotes, resetServiceHealth, describeService, silent, serviceTrouble } from '../vera/ServiceHealth'
 import { Stage, addStage, appMs, yourMs, byWho, WHO_MODEL, WHO_JEV, WHO_SEARCH, WHO_PHONE, WHO_YOU } from '../vera/RunStages'
 import { SelectorCall, selectorCalls, selectorTotals, selectorStages, selectorLabel } from '../vera/SelectorMetrics'
-import { generationMonitor, GenerationRequestLog, GenerationEnd, redactGenerationText } from '../vera/GenerationMonitor'
+import { generationMonitor, GenerationRequestLog, GenerationEnd, redactGenerationError } from '../vera/GenerationMonitor'
 import { compositionFromJson, compositionToJson, editComposition, selectEdit, Composition, CompositionEdit, EditResult } from '../vera/VeraComposition'
 
 /** How the system prompt picks the std/ui components it describes: 'full', 'phrases' or 'prompt' (VeraUiSelect.ets). */
@@ -765,6 +765,7 @@ export struct GeneratePage {
     this.totalMs = Math.max(0, Date.now() - this.genStartTime)
     this.finishMetrics(this.runId)
     this.acceptedMetrics = this.copyMetrics(this.metricTotals)
+    generationMonitor.publishSource(this.compiledSource, this.mode, settings.getApiKey())
   }
 
   /** A new app has no project yet, so it has no versions; the id is empty until the first Save. */
@@ -1483,6 +1484,7 @@ export struct GeneratePage {
       if (client !== null) { try { client.destroy() } catch (_e) {} }
     }
     let monitor: GenerationRequestLog | null = null
+    let credential = settings.getApiKey()
     let cancelRequest = (): void => { monitor?.cancel(); destroyClient() }
     this.activeServerAbortRun = run
     this.activeServerAbort = cancelRequest
@@ -1515,7 +1517,9 @@ export struct GeneratePage {
       message['role'] = 'user'
       message['content'] = requested
       messages.push(message)
-      monitor = generationMonitor.begin('server', 'program rewrite', '', run.toString(), JSON.stringify(messages))
+      let prompt = ''
+      try { prompt = JSON.stringify(messages) } catch (_e) {}
+      monitor = generationMonitor.begin('server', 'program rewrite', '', run.toString(), prompt, undefined, credential)
       if (operation.isCancelled()) { monitor.cancel(); return }
       client = http.createHttp()
       let resp = await client.request(serverUrl() + '/compile', {
@@ -1587,7 +1591,7 @@ export struct GeneratePage {
           this.compileErrors = 'Server error: HTTP ' + resp.responseCode + ' — ' + body.substring(0, 200)
         }
         monitor.delta('content', this.generatedSource)
-        monitor.fail('Server HTTP ' + resp.responseCode.toString())
+        monitor.fail(redactGenerationError('Server HTTP ' + resp.responseCode.toString() + ': ' + this.compileErrors, credential))
         this.status = 'Server generation failed'
       }
       let end = new GenerationEnd()
@@ -1595,9 +1599,9 @@ export struct GeneratePage {
       monitor.end(end)
     } catch (e) {
       if (operation.isCancelled()) { monitor?.cancel() }
-      else { monitor?.fail('Server request or validation failed') }
+      else { monitor?.fail(redactGenerationError((e as Error).message || 'Server request or validation failed', credential)) }
       if (run !== this.runId || this.cancelRequested) { return }
-      this.compileErrors = 'Request failed: ' + redactGenerationText((e as Error).message || 'Server request failed')
+      this.compileErrors = 'Request failed: ' + (e as Error).message
       this.status = 'Server unreachable'
     } finally {
       // Do not clear a newer request's abort hook if Stop was followed quickly
@@ -2808,6 +2812,7 @@ host.worldGuide = this.worldGuide
         this.compiledSource = next
         this.generatedSource = next
         this.compiledVbc2 = compiled.vbc2
+        generationMonitor.publishSource(this.compiledSource, this.mode, settings.getApiKey())
         return false
       }
     } catch (e) {

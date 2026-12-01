@@ -10,7 +10,7 @@ import signal
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from local_live import LiveStore
+from local_live import MAX_JSON_LINE_BYTES, MAX_MARKER_CHARS, LiveStore
 
 
 PHONE_DIR = "/data/app/el2/100/base/com.vera.probe.dyn/haps/entry/files/vera"
@@ -23,7 +23,8 @@ _MODE_FILES = {
     "server": ("server-live.jsonl", "server-prompt.txt"),
 }
 _MAX_MARKER = 1024
-_MAX_JSON_LINE = 2 * 1024 * 1024
+_MAX_JSON_LINE = MAX_JSON_LINE_BYTES
+_MAX_JSON_SCAN = 4 * 1024 * 1024
 _MAX_CHUNK = 65536
 _COMMAND_TIMEOUT = 8.0
 _CLEANUP_TIMEOUT = 1.0
@@ -137,6 +138,37 @@ async def _reap(launch: asyncio.Task[asyncio.subprocess.Process]) -> None:
                     asyncio.create_task(_reap(task))
 
             launch.add_done_callback(reap_late)
+
+
+def _json_boundary(line: bytes) -> tuple[str, str, bool] | None:
+    if len(line) > _MAX_JSON_LINE:
+        return None
+    try:
+        event = json.loads(line.decode("utf-8", errors="replace"))
+    except (ValueError, UnicodeError, RecursionError):
+        return None
+    if not isinstance(event, dict):
+        return None
+    identity = event.get("id")
+    if not isinstance(identity, str) or not identity.strip() or len(identity) > MAX_MARKER_CHARS:
+        return None
+    seq = event.get("seq")
+    if "seq" in event and (type(seq) is not int or not 0 <= seq <= 10**18):
+        return None
+    action = event.get("event")
+    if action == "begin":
+        if (
+            (seq is not None and seq != 0)
+            or event.get("source") not in ("local", "cloud", "server")
+            or not all(isinstance(event.get(key), str) for key in ("kind", "model", "turn", "time", "prompt"))
+        ):
+            return None
+    elif action == "delta":
+        if event.get("channel") not in ("content", "reasoning", "tool") or not isinstance(event.get("text"), str):
+            return None
+    elif action != "end" or not isinstance(event.get("finish"), str):
+        return None
+    return action, identity, action == "begin" and event["kind"] == "assembled source"
 
 
 class PhoneSource:
@@ -274,9 +306,14 @@ class PhoneSource:
         suffix = b""
         suffix_size = 0
         suffix_complete = False
-        while offset:
+        lower = max(0, snapshot.size - _MAX_JSON_SCAN)
+        earliest: int | None = None
+        artifact: int | None = None
+        ended: set[str] = set()
+        unresolved: set[str] = set()
+        while offset and (offset > lower or earliest is None or unresolved):
             await self._require_selection(selected)
-            start = max(0, offset - _MAX_CHUNK)
+            start = max(lower if offset > lower else 0, offset - _MAX_CHUNK)
             output = bytearray()
             while len(output) < offset - start:
                 await self._require_selection(selected)
@@ -294,15 +331,22 @@ class PhoneSource:
                     if not suffix_complete or len(line) + suffix_size > _MAX_JSON_LINE:
                         continue
                     line += suffix
-                try:
-                    event = json.loads(line)
-                except (ValueError, UnicodeError, RecursionError):
+                boundary = _json_boundary(line)
+                if boundary is None:
                     continue
-                if (
-                    isinstance(event, dict) and event.get("event") == "begin"
-                    and isinstance(event.get("id"), str) and event["id"]
-                ):
-                    return position + 1
+                action, identity, assembled = boundary
+                if action == "end":
+                    ended.add(identity)
+                    unresolved.discard(identity)
+                elif action == "delta":
+                    if identity not in ended:
+                        unresolved.add(identity)
+                else:
+                    unresolved.discard(identity)
+                    if earliest is None or identity not in ended:
+                        earliest = position + 1
+                    if artifact is None and assembled and identity in ended:
+                        artifact = position + 1
             if len(lines) > 1:
                 suffix_size = len(lines[0])
                 suffix = lines[0]
@@ -311,6 +355,19 @@ class PhoneSource:
                 suffix_size += len(raw)
                 suffix = raw + suffix if suffix_size <= _MAX_JSON_LINE else b""
             offset = start
+            if earliest is not None and artifact is not None and not unresolved:
+                break
+        if offset == 0 and suffix_complete:
+            boundary = _json_boundary(suffix) if suffix_size <= _MAX_JSON_LINE else None
+            if boundary is not None:
+                action, identity, assembled = boundary
+                if action == "begin":
+                    if earliest is None or identity not in ended:
+                        earliest = 0
+                    if artifact is None and assembled and identity in ended:
+                        artifact = 0
+        if earliest is not None:
+            return min(earliest, artifact) if artifact is not None else earliest
         return 0
 
     async def _start_offset(self, size: int) -> int:
@@ -398,7 +455,10 @@ class PhoneSource:
                 if active != selected:
                     if selected is not None:
                         store.restart()
-                        if on_data is not None and last_output and not last_output.endswith(b"\n"):
+                        if (
+                            selected.mode == "legacy" and active.mode != "legacy"
+                            and on_data is not None and last_output and not last_output.endswith(b"\n")
+                        ):
                             on_data(b"\n")
                             last_output = b"\n"
                     selected = active
@@ -414,6 +474,7 @@ class PhoneSource:
                         store.restart()
                         bookmark.reset()
                     if bookmark.offset is None:
+                        store.set_connection(f"Connected; locating latest request; {selected.status}")
                         if self.all_requests:
                             candidate = 0
                         elif selected.mode == "legacy":
@@ -445,9 +506,9 @@ class PhoneSource:
                             store.feed(payload)
                         bookmark.offset += len(raw)
                         bookmark.anchor = (bookmark.anchor + raw)[-_ANCHOR_SIZE:]
-                        if on_data is not None:
-                            on_data(raw)
-                            last_output = raw[-1:]
+                        if on_data is not None and payload:
+                            on_data(payload)
+                            last_output = payload[-1:]
             except _ModeChanged:
                 continue
             except _FileChanged as error:

@@ -147,8 +147,7 @@ export class SideCall {
 class StreamTurn {
   monitor?: GenerationRequestLog
   usage: GenerationEnd = new GenerationEnd()
-  buffer: string = ''
-  rawBody: string = ''
+  toolNames: Map<number, string> = new Map<number, string>()
   content: string = ''
   reasoning: string = ''
   finishReason: string = ''
@@ -558,6 +557,8 @@ export class DeepSeekEngine {
   private activeOperations: DeepSeekEngine[] = []
   private generationVersion: number = 0
   private sideCallsVersion: number = 0
+  private buffer: string = ''
+  private rawBody: string = ''
   private text: string = ''
   private inputTokens: number = 0
   private outputTokens: number = 0
@@ -1142,6 +1143,8 @@ export class DeepSeekEngine {
       maxTokens: number, onToken: TokenCallback, tools: string, src: string, round: number, kind: string = ''): Promise<StreamTurn> {
     throwIfCancelled(this.operationCancellation)
     let key = settings.getApiKey()
+    this.buffer = ''
+    this.rawBody = ''
     let turn = new StreamTurn()
     let pending: Map<number, ToolCallAccumulator> = new Map<number, ToolCallAccumulator>()
     let prompt = ''
@@ -1152,91 +1155,85 @@ export class DeepSeekEngine {
     let unsubscribe = this.operationCancellation.onCancel((): void => { monitor.cancel() })
     let client: http.HttpRequest | null = null
     try {
-      return await this.streamRequest(messages, temperature, maxTokens, onToken, tools, src, round, key, turn, pending,
-        (created: http.HttpRequest): void => { client = created })
+      client = http.createHttp()
+      this.client = client
+      let requestClient = client
+      let decoder = util.TextDecoder.create('utf-8')
+
+      client.on('dataReceive', (chunk: ArrayBuffer): void => {
+        if (isCancelled(this.operationCancellation) || this.client !== requestClient) { return }
+        let piece = ''
+        try {
+          piece = decoder.decodeToString(new Uint8Array(chunk), { stream: true })
+        } catch (e) {
+          console.error('Stream decode failed: ' + (e as Error).message)
+          return
+        }
+        this.rawBody += piece
+        this.feed(piece, turn, pending, onToken)
+      })
+
+      let code = 0
+      let body = this.buildBody(messages, temperature, maxTokens, tools)
+      turn.timing.bodyChars = body.length
+      turn.timing.sentAt = Date.now()
+      try {
+        throwIfCancelled(this.operationCancellation)
+        let header: Record<string, string> = {}
+        header['Content-Type'] = 'application/json'
+        header['Accept'] = 'text/event-stream'
+        header['Authorization'] = 'Bearer ' + key
+        code = await client.requestInStream(settings.getBaseUrl() + '/chat/completions', {
+          method: http.RequestMethod.POST,
+          header: header,
+          extraData: body,
+          connectTimeout: 15000,
+          readTimeout: 300000
+        })
+        throwIfCancelled(this.operationCancellation)
+      } catch (e) {
+        throwIfCancelled(this.operationCancellation)
+        noteService(SERVICE_DEEPSEEK, false, (e as Error).message)
+        throw new Error(settings.providerLabel() + ' request failed: ' + (e as Error).message)
+      } finally {
+        this.cleanup(client)
+      }
+      throwIfCancelled(this.operationCancellation)
+      if (code !== 200) {
+        noteService(SERVICE_DEEPSEEK, false, httpFailure(code, this.rawBody))
+        throw new Error(httpErrorMessage(code, this.rawBody))
+      }
+      noteService(SERVICE_DEEPSEEK, true)
+
+      let toolCalls: ToolCallAccumulator[] = []
+      pending.forEach((tc: ToolCallAccumulator) => { toolCalls.push(tc) })
+      turn.toolCalls = toolCalls
+      turn.timing.endAt = Date.now()
+      turn.timing.finishReason = turn.finishReason
+      turn.timing.toolCalls = toolCalls.length
+      logTurn(src, round, turn.timing)
+      let calls: Object[] = []
+      for (let tc of toolCalls) {
+        let c: Record<string, Object> = {}
+        c['name'] = tc.name
+        c['arguments'] = tc.arguments
+        calls.push(c)
+      }
+      traceTurn(src, round, turn.timing, turn.reasoning, turn.content, calls, tools === TOOLS_AUTO)
+      turn.toolNames.forEach((name: string, index: number): void => {
+        monitor.delta('tool', 'index=' + index.toString() + ' name=' + name + '\n')
+      })
+      turn.usage.finish = turn.finishReason
+      monitor.end(turn.usage)
+      return turn
     } catch (e) {
-      if (isCancelled(this.operationCancellation)) { monitor.cancel(); throw e as Error }
-      monitor.fail('Request failed')
-      throw new Error(redactGenerationError((e as Error).message || 'Request failed', key))
+      if (isCancelled(this.operationCancellation)) { monitor.cancel() }
+      else { monitor.fail(redactGenerationError((e as Error).message || 'Request failed', key)) }
+      throw e as Error
     } finally {
       unsubscribe()
       if (client !== null) { this.cleanup(client) }
     }
-  }
-
-  private async streamRequest(messages: Record<string, Object>[], temperature: number, maxTokens: number,
-      onToken: TokenCallback, tools: string, src: string, round: number, key: string, turn: StreamTurn,
-      pending: Map<number, ToolCallAccumulator>, created: (client: http.HttpRequest) => void): Promise<StreamTurn> {
-    let requestClient = http.createHttp()
-    created(requestClient)
-    this.client = requestClient
-    let decoder = util.TextDecoder.create('utf-8')
-    requestClient.on('dataReceive', (chunk: ArrayBuffer): void => {
-      if (isCancelled(this.operationCancellation) || this.client !== requestClient) { return }
-      let piece = ''
-      try {
-        piece = decoder.decodeToString(new Uint8Array(chunk), { stream: true })
-      } catch (e) {
-        console.error('Stream decode failed: ' + redactGenerationError((e as Error).message || 'Invalid stream encoding', key))
-        return
-      }
-      if (turn.rawBody.length < 16384) { turn.rawBody += piece.substring(0, 16384 - turn.rawBody.length) }
-      this.feed(piece, turn, pending, onToken)
-    })
-
-    let code = 0
-    let body = this.buildBody(messages, temperature, maxTokens, tools)
-    turn.timing.bodyChars = body.length
-    turn.timing.sentAt = Date.now()
-    try {
-      throwIfCancelled(this.operationCancellation)
-      let header: Record<string, string> = {}
-      header['Content-Type'] = 'application/json'
-      header['Accept'] = 'text/event-stream'
-      header['Authorization'] = 'Bearer ' + key
-      code = await requestClient.requestInStream(settings.getBaseUrl() + '/chat/completions', {
-        method: http.RequestMethod.POST,
-        header: header,
-        extraData: body,
-        connectTimeout: 15000,
-        readTimeout: 300000
-      })
-      throwIfCancelled(this.operationCancellation)
-    } catch (e) {
-      throwIfCancelled(this.operationCancellation)
-      let message = redactGenerationError((e as Error).message || 'Request failed', key)
-      noteService(SERVICE_DEEPSEEK, false, message)
-      throw new Error(settings.providerLabel() + ' request failed: ' + message)
-    }
-    throwIfCancelled(this.operationCancellation)
-    if (code !== 200) {
-      turn.monitor?.fail('HTTP ' + code.toString())
-      noteService(SERVICE_DEEPSEEK, false, redactGenerationError(httpFailure(code, turn.rawBody), key))
-      throw new Error(redactGenerationError(httpErrorMessage(code, turn.rawBody), key))
-    }
-    let remainder = decoder.decodeToString(new Uint8Array(0), { stream: false })
-    this.feed(remainder + '\n', turn, pending, onToken)
-    throwIfCancelled(this.operationCancellation)
-    noteService(SERVICE_DEEPSEEK, true)
-
-    let toolCalls: ToolCallAccumulator[] = []
-    pending.forEach((tc: ToolCallAccumulator) => { toolCalls.push(tc) })
-    turn.toolCalls = toolCalls
-    turn.timing.endAt = Date.now()
-    turn.timing.finishReason = turn.finishReason
-    turn.timing.toolCalls = toolCalls.length
-    logTurn(src, round, turn.timing)
-    let calls: Object[] = []
-    for (let tc of toolCalls) {
-      let c: Record<string, Object> = {}
-      c['name'] = tc.name
-      c['arguments'] = tc.arguments
-      calls.push(c)
-    }
-    traceTurn(src, round, turn.timing, turn.reasoning, turn.content, calls, tools === TOOLS_AUTO)
-    turn.usage.finish = turn.finishReason
-    turn.monitor?.end(turn.usage)
-    return turn
   }
 
   private buildBody(messages: Record<string, Object>[], temperature: number,
@@ -1289,14 +1286,14 @@ export class DeepSeekEngine {
    */
   private feed(piece: string, turn: StreamTurn, pending: Map<number, ToolCallAccumulator>,
       onToken: TokenCallback): void {
-    turn.buffer += piece
-    let nl = turn.buffer.indexOf('\n')
+    this.buffer += piece
+    let nl = this.buffer.indexOf('\n')
     while (nl >= 0) {
       if (isCancelled(this.operationCancellation)) { return }
-      let line = turn.buffer.substring(0, nl)
-      turn.buffer = turn.buffer.substring(nl + 1)
+      let line = this.buffer.substring(0, nl)
+      this.buffer = this.buffer.substring(nl + 1)
       this.handleLine(line.trim(), turn, pending, onToken)
-      nl = turn.buffer.indexOf('\n')
+      nl = this.buffer.indexOf('\n')
     }
   }
 
@@ -1345,7 +1342,6 @@ export class DeepSeekEngine {
         let toolCalls = delta['tool_calls'] as Object[]
         if (toolCalls !== null && toolCalls !== undefined) {
           turn.timing.saw('tool')
-          try { turn.monitor?.delta('tool', JSON.stringify(toolCalls)) } catch (_e) {}
           if (this.firstAnyAt === 0) { this.firstAnyAt = Date.now() }
           for (let raw of toolCalls) {
             let tc = raw as Record<string, Object>
@@ -1360,7 +1356,10 @@ export class DeepSeekEngine {
             let fn = tc['function'] as Record<string, Object>
             if (fn !== null && fn !== undefined) {
               let name = fn['name']
-              if (typeof name === 'string' && (name as string).length > 0) { acc!.name = name as string }
+              if (typeof name === 'string' && (name as string).length > 0) {
+                acc!.name = name as string
+                turn.toolNames.set(index, (turn.toolNames.get(index) || '') + (name as string))
+              }
               let args = fn['arguments']
               if (typeof args === 'string') { acc!.arguments = acc!.arguments + (args as string) }
             }
@@ -1379,9 +1378,10 @@ export class DeepSeekEngine {
       let output = usage['completion_tokens']
       if (typeof output === 'number') { turn.outputTokens = output as number; turn.usage.output_tokens = output as number }
       let cached = usage['prompt_cache_hit_tokens']
+      if (typeof cached === 'number') { turn.cacheHitTokens = cached as number }
       let details = usage['prompt_tokens_details'] as Record<string, Object>
       if (typeof cached !== 'number' && details !== undefined && details !== null) { cached = details['cached_tokens'] }
-      if (typeof cached === 'number') { turn.cacheHitTokens = cached as number; turn.usage.cached_tokens = cached as number }
+      if (typeof cached === 'number') { turn.usage.cached_tokens = cached as number }
     }
   }
 }
