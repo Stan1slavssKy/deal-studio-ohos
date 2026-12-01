@@ -14,7 +14,6 @@ function fixture(options = {}) {
   let release; const gate = new Promise(resolve => { release = resolve })
   const sdk = [{kit:'Kit',module:'camera',name:'setTorchMode',params:'enabled: boolean',returnType:'void',description:'Control flashlight',since:'1',file:'camera',permission:'',deprecated:false,systemapi:false}]
   const stubs = {
-    ...options.dependencies,
     '@kit.PerformanceAnalysisKit': {hilog:{info(){},warn(){}}}, '@kit.CoreFileKit':{fileIo:{mkdirSync(){}}},
     '@kit.AbilityKit': {common:{},insightIntentDriver:{GetInsightIntentFlag:{GET_FULL_INSIGHT_INTENT:1}, async getAllInsightIntentInfo(){events.push('registry');if(options.delayed)await gate;if(options.indexFails)throw Error('registry unavailable');events.push('registry-done');return []}}},
     '@kit.BasicServicesKit': {request:{async downloadFile(){events.push('download');return {on(name,fn){if(name==='fail' && options.downloadFails)setImmediate(()=>fn(1));if(name==='complete' && !options.downloadFails)setImmediate(()=>{exists=true;fn()})}}}}},
@@ -23,12 +22,13 @@ function fixture(options = {}) {
     './VeraIntentCatalog':{INTENT_CATALOG:[]},
     './VeraEmbeddings':{embedModelExists:()=>exists,embedModelPath:()=>'/test/model',EMBED_MODEL_URL:'https://example.test/model',async loadEmbeddingModel(){events.push('model');model=!options.modelFails;return model}},
     './VeraSdkEmbeddingCache':{async ensureSdkEmbeddings(){assert(model);assert(load('VeraSdkIndex').sdkIndexSize()>0 || options.indexFails);events.push('sdk-vectors')},sdkEmbeddingsReady:()=>events.includes('sdk-vectors')},
-    './VeraIntentEmbeddingCache':{async ensureIntentEmbeddings(){assert(model);assert(events.includes('registry-done') || options.indexFails);events.push('intent-vectors')},intentEmbeddingsReady:()=>events.includes('intent-vectors')}
+    './VeraIntentEmbeddingCache':{async ensureIntentEmbeddings(){assert(model);assert(events.includes('registry-done') || options.indexFails);events.push('intent-vectors')},intentEmbeddingsReady:()=>events.includes('intent-vectors')},
+     ...options.dependencies
   }
   function load(name){
     if(cache.has(name))return cache.get(name).exports
     const file=path.join(base,name+'.ets'), source=fs.readFileSync(file,'utf8'), mod={exports:{}};cache.set(name,mod)
-    const result=ts.transpileModule(source,{fileName:name+'.ts',compilerOptions:{target:ts.ScriptTarget.ES2020,module:ts.ModuleKind.CommonJS,esModuleInterop:true},reportDiagnostics:true})
+    const result=ts.transpileModule(source.replace(/^@Concurrent\s*$/gm,''),{fileName:name+'.ts',compilerOptions:{target:ts.ScriptTarget.ES2020,module:ts.ModuleKind.CommonJS,experimentalDecorators:true},reportDiagnostics:true})
     assert.equal((result.diagnostics||[]).filter(d=>d.category===ts.DiagnosticCategory.Error).length,0,
       file+': '+(result.diagnostics||[]).map(d=>{const at=d.file&&d.file.getLineAndCharacterOfPosition(d.start||0);return (at?`${at.line+1}:${at.character+1} `:'')+ts.flattenDiagnosticMessageText(d.messageText,'\n')}).join('\n'))
     const req=id=>{if(Object.hasOwn(stubs,id))return stubs[id];if(id.startsWith('.'))return load(path.relative(base,path.resolve(path.dirname(file),id)));throw Error('Unexpected dependency '+id)}
@@ -83,16 +83,34 @@ async function test(name,fn){try{const observed=await fn();checks.push({name,sta
     assert(preview.includes('onStateSnapshot'));assert(preview.includes('private createSubscriber('))
 
     const {loadVera,loadSource,sourceRoot}=require('./source-loader'), C=loadVera('VeraCompiler'), V=loadVera('VeraInterpreter'), U=loadVera('VeraUi')
-    const {StageTrace}=loadSource(path.join(sourceRoot,'runtime/trace/StageTrace.ets'))
+    const trace=loadSource(path.join(sourceRoot,'runtime/trace/StageTrace.ets')), {StageTrace}=trace
     global.ObservedV2=c=>c;global.Trace=()=>{}
     const {createPreview,declaration}=require('./preview-fixture')
     assert(declaration(preview,'  private dispatch(').includes('this.dispatchFieldAction('))
     assert(declaration(preview,'  private async configure(').includes('await this.runtime.acquire('))
     assert(declaration(preview,'  private createSubscriber(').includes('this.onStateSnapshot(encoded)'))
-    const values=new Map(), store={saveState(p,v,stamp,encoded){values.set(p+'/'+v,{stamp,encoded})},loadState(p,v,stamp){const value=values.get(p+'/'+v);return value&&value.stamp===stamp?value.encoded:''}}
-    let tick, machines=0
-    const actors=fixture({dependencies:{
-      '../vera/ProjectStore':{store},
+     const stateRoot='/capability-fixture/vera', worker=require('./state-io-check').createWorkerFixture(stateRoot)
+     const filesystem=new Proxy(worker.filesystem,{get(target,key){
+       if(key==='readTextSync')return file=>{
+         assert(!worker.workerActive(),'worker must use bounded byte reads')
+         if(!worker.disk.has(file))throw Object.assign(Error('absent'),{code:13900002})
+         return worker.disk.get(file)
+       }
+       if(key==='mkdirSync')return file=>{
+         if(worker.workerActive())return target.mkdirSync(file)
+         if(!worker.memory.nodes.has(file))worker.memory.put(file,'','dir')
+       }
+       if(key==='statSync')return file=>worker.workerActive()?target.statSync(file):worker.memory.statSync(file)
+       return target[key]
+     }})
+     let tick, machines=0
+     const actors=fixture({dependencies:{
+       '@kit.CoreFileKit':{fileIo:filesystem},
+       '@ohos.fileio':{default:worker.legacyFilesystem},
+       '@kit.ArkTS':{taskpool:worker.taskpool,util:worker.util},
+       '@kit.CryptoArchitectureKit':{cryptoFramework:worker.cryptoFramework},
+       '@kit.BasicServicesKit':{systemDateTime:{TimeType:{STARTUP:0},getUptime:()=>require('node:perf_hooks').performance.now()}},
+       '../vera/FormUpdater':{scheduleCardRefresh(){}},
       '../vera/VeraInterpreter':{...V,VirtualMachine:class extends V.VirtualMachine {constructor(...args){super(...args);machines++}}},
       '../vera/VeraUi':U,
       '../vera/VeraGfx':loadVera('VeraGfx'),
@@ -100,9 +118,11 @@ async function test(name,fn){try{const observed=await fn();checks.push({name,sta
       '../vera/VeraConsentStore':{consent:{has:()=>false,remember(){}}},
       '../vera/VeraIntents':{runRawIntent:()=>{throw Error('Unexpected intent')}},
       '../vera/VeraSdkBackend':{runSdkAdapter:()=>{throw Error('Unexpected SDK call')}},
-      './trace/StageTrace':{StageTrace}
+      './trace/StageTrace':trace
     }})
-    const {InProcessHost,HostOperationFailure}=actors.load('../runtime/InProcessHost')
+     const {store}=actors.load('ProjectStore');store.init('/capability-fixture')
+     const values=()=>[...worker.disk.keys()].filter(file=>file.endsWith('.state.json'))
+     const {InProcessHost,HostOperationFailure}=actors.load('../runtime/InProcessHost')
     const {HostEffectsBridge}=actors.load('../runtime/HostEffectsBridge')
     const runtime=new InProcessHost(), errors=[]
     const {probe:controller}=createPreview({runtime,HostOperationFailure,HostEffectsBridge,mocks:{
@@ -128,17 +148,30 @@ async function test(name,fn){try{const observed=await fn();checks.push({name,sta
       assert.deepEqual(errors,[]);assert.equal(controller.flushFailure,null)
       Object.assign(controller,{disposed:false,acquireGeneration:controller.acquireGeneration+1,activeProgram:'',persistKey:'',seedState:JSON.stringify(snapshots.at(-1))})
       await load();assert.equal(count(await snapshot()),8)
-      assert(trees.every(tree=>tree[0].kind==='apptheme'));assert.equal(values.size,1)
+      assert(trees.every(tree=>tree[0].kind==='apptheme'));assert.equal(values().length,1)
       function walk(nodes){return nodes.flatMap(n=>[n,...walk(n.children||[])])}
        assert.deepEqual(trees.map(tree=>walk(tree).find(n=>n.kind==='numbertext').numberValue),[7,8,8,8])
       controller.persistKey='chat-fixture/1';controller.seedState='';await load()
       const extensionVm=new V.VirtualMachine(V.deserializeVbc2(controller.vbc2),new U.UiHostEnvironment())
       const external=extensionVm.execute('change',[V.decodeRuntimeValue(JSON.parse(await snapshot())),new V.VeraNumberValue(5)])
-      store.saveState('chat-fixture','1',controller.stamp(),JSON.stringify(V.encodeRuntimeValue(external)))
-      const handleBefore=controller.handle, machinesBefore=machines
-      controller.onResume();await pause()
-      assert.strictEqual(controller.handle,handleBefore);assert.equal(machines,machinesBefore)
-      assert.equal(count(values.get('chat-fixture/1').encoded),13);assert.equal(count(await snapshot()),13)
+       const storage=store.createStateStorage()
+       try {
+         const header=await storage.readHeader('chat-fixture/1')
+         assert(header)
+         const committed=await storage.commit({operationId:'external-widget',pre:{appId:header.appId,vmGeneration:header.vmGeneration,baseRevision:header.revision},
+           schemaVersion:1,stamp:controller.stamp(),payload:new TextEncoder().encode(JSON.stringify(V.encodeRuntimeValue(external))).buffer,
+           backupPolicy:{eligible:false,everyNCommits:1,minIntervalMs:0,retry:false}})
+         assert.equal(committed.result.status,'COMMITTED')
+       } finally {await storage.close()}
+       const handleBefore=controller.handle, machinesBefore=machines, actorBefore=runtime.registry.get(handleBefore.appId).actor
+       controller.onResume();await pause()
+       assert.equal(controller.handle.appId,handleBefore.appId);assert.equal(controller.handle.leaseId,handleBefore.leaseId)
+       assert.equal(controller.handle.vmGeneration,handleBefore.vmGeneration+1)
+       assert.strictEqual(runtime.registry.get(handleBefore.appId).actor,actorBefore);assert.equal(machines,machinesBefore)
+       await assert.rejects(runtime.requestSnapshot(handleBefore),/INVALID_HANDLE/)
+       assert.equal(count(await store.loadState('chat-fixture','1',controller.stamp())),13);assert.equal(count(await snapshot()),13)
+       assert.equal(walk(trees.at(-1)).find(node=>node.kind==='numbertext').numberValue,13)
+
       controller.startTimer('fixture',{interval:100,action:'change'});controller.appForeground=false
       const stateBefore=await snapshot(), snapshotsBefore=snapshots.length, lastFire=controller.timerLastFire.get('fixture')
       tick();await pause();assert.equal(await snapshot(),stateBefore);assert.equal(snapshots.length,snapshotsBefore);assert.equal(controller.timerLastFire.get('fixture'),lastFire)
@@ -151,7 +184,7 @@ async function test(name,fn){try{const observed=await fn();checks.push({name,sta
       assert.equal(controller.handle,null);await assert.rejects(runtime.requestSnapshot(released),/INVALID_HANDLE/)
     } finally {await runtime.dispose()}
 
-   return {sharedInitialization:true,initialAndActionSnapshots:true,resumeExistingRunner:true,backgroundTicksSkipped:true,disappearTimersStopped:true,snapshots,decodedTrees:trees,savedKeys:[...values.keys()]}
+   return {sharedInitialization:true,initialAndActionSnapshots:true,resumeExistingRunner:true,backgroundTicksSkipped:true,disappearTimersStopped:true,snapshots,decodedTrees:trees,savedKeys:values().map(file=>file.slice(stateRoot.length+1,-'.state.json'.length))}
  })
  const hashes={};for(const file of ['entry/src/main/ets/vera/VeraCapabilities.ets','entry/src/main/ets/vera/VeraSdkIndex.ets','entry/src/main/ets/vera/VeraIntentRegistry.ets','entry/src/main/ets/vera/VeraIntentIndex.ets','entry/src/main/ets/pages/GeneratePage.ets','entry/src/main/ets/components/VeraPreview.ets','entry/src/main/ets/runtime/AppActor.ets','entry/src/main/ets/runtime/InProcessHost.ets','entry/src/main/ets/runtime/HostEffectsBridge.ets','entry/src/main/ets/runtime/EffectController.ets','tools/vera-harness/capability-check.js'])hashes[file]=crypto.createHash('sha256').update(fs.readFileSync(path.join(root,file))).digest('hex')
  const report={source_sha256:hashes,expected:'All capability and renderer lifecycle workflows PASS; current values are emitted without migrating state.',observed:checks.every(c=>c.status==='PASS')?'PASS':'FAIL',revision:cp.execFileSync('git',['rev-parse','HEAD'],{cwd:root,encoding:'utf8'}).trim(),command:process.argv.join(' '),inputs:'mocked native registry, SDK rawfile, download, embedding boundaries; 10000ms timeout accelerated to 20ms',checks}

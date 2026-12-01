@@ -146,10 +146,30 @@ try {
   assert.deepEqual(fs.readFileSync(first), fs.readFileSync(second), 'two independent runs must be byte-identical')
   const full = JSON.parse(fs.readFileSync(first, 'utf8'))
   assert.equal(full.environment, 'MOCKED')
-  assert.equal(full.scenarios.length, 16)
+  assert.deepEqual(full.scenarios.map(scenario => scenario.name), [
+    'real renderer load/action order, reveal and payload privacy',
+    'real previews have independent sessions and disabled rendering never hashes',
+    'real renderer traps clear effects, stop timers and never commit input',
+    'real field-action queue blocks composition, applies in order and drops stale actions',
+    'real ticker gates preserve elapsed time and trace delivered/skipped ticks',
+    'real surface gates, frame execution and draw keep effects fenced',
+    'real effect requests/results route current replies and gate stale callbacks',
+    'resume reports both reload decisions without extra store loads',
+    'surface summaries follow actual save gates and executed draws after effects and view',
+    'effect requests forward raw mode and generation through consent and direct calls',
+    'field cancellation traces only removed actions with the existing reasons',
+    'MOCKED fixed-step fast ticker defers pending edits and retains elapsed gap',
+    'MOCKED preview-mode transitions and dark callbacks redraw without persistence',
+    'MOCKED consent queue blocks followers then routes out-of-order replies by effect identity',
+    'MOCKED corrupt-state recovery commits before publishing a fresh state',
+    'MOCKED save failure rolls back input without publishing or changing durable state',
+    'MOCKED stale-revision reload fails closed when generation publication cannot be saved',
+    'MOCKED view and draw failures preserve commit policy and effect fencing',
+    'MOCKED resolved effect failure strings retain classified outcomes and payload hashes'
+  ])
   const rendererLoad = full.scenarios.find(scenario => scenario.name === 'real renderer load/action order, reveal and payload privacy')
   assert.equal(rendererLoad.segments[0][0].event, 'TIMERS_STOPPED', 'capture must include setup events even if check clears its local array')
-  assert(rendererLoad.segments[0].some(record => record.event === 'SAVE'))
+  assert(rendererLoad.segments[0].some(record => record.event === 'STATE_COMMIT_OK'))
   const firstBytes = fs.readFileSync(first), firstStat = fs.statSync(first)
   if (posix) fs.chmodSync(first, 0o400)
   run(['--compare', '--output', first])

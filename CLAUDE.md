@@ -137,11 +137,21 @@ of Qwen3.5's layers are recurrent, so a shared prompt beginning is kept only up 
 every 512 tokens (`llama_chat.h`, at most 12 of ~19 MB). The plan of needs stays with the cloud model. The pipeline does not change, only the transport: `LocalModel.ets` takes the
 chat-completions payload DeepSeekEngine, VeraChat, VeraAsk and VeraLive already build, renders it in the model's chat
 template (`QwenTemplate.ets`: Qwen2.5's and Qwen3.5's) and hands back SSE lines or a response body. A new screen still needs the cloud key for its plan;
-JevProxy still asks the cloud (it reads logprobs), Jev and Exa are not model calls. `VERA-LOCAL` in hilog. Checks:
+JevProxy still asks the cloud (it reads logprobs), Jev and Exa are not model calls. `VERA-LOCAL` in hilog.
+
+What the local model is sent differs from the cloud's on the way out, and only there (the cloud's requests do not change):
+the signatures it may need, by past requests like this one (`LocalSignatures.ets`, `rawfile/local-requests.json`, the same
+index as vera-tuning's `data/v2/request-index.json`); the required parameters in the call hints of the phone functions
+found (`LocalCallHints.ets`); programs to edit or repair collapsed, with `__PASSTHROUGH__` for the fields a handler keeps
+(`LocalPassthrough.ets`, filled out before they are checked or kept). vera-tuning's examples are rendered by this same code,
+for the model trained on `data/v2`; the released epoch2 was trained on the requests without it. A release may have LoRA
+adapters (`LocalModelRelease.adapters`, `adapterFor`): `refine` answers a change, `repair` a quoted failure, the model alone the rest; none
+is listed yet. Changing the adapter drops the kept prompt. Checks:
+`local-signatures-check.js`, `local-call-hints-check.js`, `local-passthrough-check.js`,
 `tools/vera-harness/qwen-template-check.js` (with `VERA_TUNING_DIR=~/work/vera/vera-tuning` it renders the held-out
 splits through transformers too and needs the same bytes), `local-model-check.js`, and the native side on the host
 against a real GGUF: `cmake -S tools/llama-chat-test -B /tmp/llama-chat-test-build && cmake --build
-/tmp/llama-chat-test-build -j && /tmp/llama-chat-test-build/llama_chat_test MODEL.gguf`.
+/tmp/llama-chat-test-build -j && /tmp/llama-chat-test-build/llama_chat_test MODEL.gguf` (with `REFINE=A.gguf REPAIR=B.gguf`, adapters of that model too).
 
 The same goes for `vera-server`, if the Server generation mode is wanted:
 `--ps veraServer http://host:port`. None of these has a default, and none
