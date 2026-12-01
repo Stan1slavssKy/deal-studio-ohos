@@ -3,6 +3,7 @@
 //   cmake -S tools/llama-chat-test -B /tmp/llama-chat-test-build && cmake --build /tmp/llama-chat-test-build -j
 //   /tmp/llama-chat-test-build/llama_chat_test                      # the UTF-8 cases only
 //   /tmp/llama-chat-test-build/llama_chat_test MODEL.gguf [PROMPTS.jsonl N]
+//   REFINE=A.gguf REPAIR=B.gguf /tmp/.../llama_chat_test MODEL.gguf    # adapters of that model too: what each changes, and back
 //
 // With a model: a reply arrives in whole characters and adds up to its text, the same prompt again decodes only its
 // last token and answers the same (greedy), a prompt that shares a beginning keeps it, a prompt over the context is
@@ -173,6 +174,34 @@ int main(int argc, char** argv) {
     CHECK(lr.finish == "cancelled", "stop ends a reply");
     ChatResult after = s.run(p, [](const std::string&) {}, stop);
     CHECK(after.text == a.text, "after a stop the next request answers as before");
+
+    if (std::getenv("REFINE") && std::getenv("REPAIR")) {
+        ChatSession l;
+        CHECK(l.load(argv[1], 16384, threads, {{"refine", std::getenv("REFINE")}, {"repair", std::getenv("REPAIR")}}), "the model loads with its adapters");
+        // Long enough an answer that a small change of the weights shows in it.
+        ChatParams q = p;
+        q.prompt = chat("You describe things.", "Describe a garden in the morning, in a few sentences.");
+        ChatParams f = q, m = q, none = q;
+        ChatResult alone = s.run(q, [](const std::string&) {}, stop);
+        f.adapter = "refine";
+        m.adapter = "repair";
+        none.adapter = "nothing";
+        auto go = [&](const ChatParams& x) { return l.run(x, [](const std::string&) {}, stop); };
+        ChatResult base = go(q), refine = go(f), refine2 = go(f), repair = go(m), back = go(q), fresh = go(f), bad = go(none), again = go(q);
+        std::printf("adapters: base '%s' | refine '%s' | repair '%s'\n", base.text.c_str(), refine.text.c_str(), repair.text.c_str());
+        CHECK(base.text == alone.text, "with no adapter asked for, a model that has some answers as the model alone");
+        CHECK(refine.text != base.text && repair.text != base.text && repair.text != refine.text, "each adapter changes the answer");
+        CHECK(refine.cached_tokens == 0, "another adapter starts the prompt from its beginning");
+        if (!l.recurrent()) { CHECK(refine2.cached_tokens > 0, "the same adapter again keeps the prompt"); }
+        CHECK(refine2.text == refine.text, "the same adapter answers the same");
+        CHECK(back.text == base.text && back.cached_tokens == 0, "taken off, the model answers as before");
+        CHECK(fresh.text == refine.text, "put on again, it answers as it did");
+        CHECK(bad.finish == "error" && bad.error.find("nothing") != std::string::npos, "an adapter that was not loaded is refused");
+        CHECK(again.text == base.text, "after a refusal the next request answers as before");
+        ChatSession broken;
+        CHECK(!broken.load(argv[1], 4096, threads, {{"refine", argv[1]}}), "a file that is no adapter is refused");
+        CHECK(!broken.loaded(), "and nothing stays loaded");
+    }
 
     if (argc >= 4) {
         std::ifstream in(argv[2]);

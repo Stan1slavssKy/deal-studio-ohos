@@ -10,7 +10,9 @@
 //     state is copied aside (a checkpoint, as llama-server keeps them) and the shared part is kept up to the last
 //     checkpoint inside it;
 //   - a reply is handed out in pieces that are whole UTF-8 characters, never a split one;
-//   - a prompt with no room left for an answer is refused, not cut.
+//   - a prompt with no room left for an answer is refused, not cut;
+//   - a request may name one of the LoRA adapters loaded beside the model ("refine", "repair"), or none. What the context holds was
+//     computed with the adapter that was on, so another one starts the prompt from its beginning.
 // Not thread-safe: the caller serialises run(), load() and unload(). stop is read between tokens.
 #pragma once
 
@@ -21,12 +23,14 @@
 #include <cstddef>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "llama.h"
 
 struct ChatParams {
     std::string prompt;
+    std::string adapter;  // the name of an adapter given to load(), empty for the model alone
     int max_tokens = 2048;
     float temperature = 0.2f;
     float top_p = 0.95f;
@@ -72,7 +76,11 @@ public:
     bool recurrent() const { return recurrent_; }
     static constexpr int kBatch = 512;
 
-    bool load(const std::string& path, int n_ctx, int n_threads) {
+    /** An adapter loaded beside the model: the name a request asks for it by, and its GGUF. */
+    using AdapterFile = std::pair<std::string, std::string>;
+
+    /** false, with nothing loaded, when the model or any of the adapters does not load: half of what was asked for answers wrongly. */
+    bool load(const std::string& path, int n_ctx, int n_threads, const std::vector<AdapterFile>& adapters = {}) {
         unload();
         auto mp = llama_model_default_params();
         mp.n_gpu_layers = 0;
@@ -85,6 +93,12 @@ public:
         cp.n_threads_batch = n_threads;
         ctx_ = llama_init_from_model(model_, cp);
         if (!ctx_) { llama_model_free(model_); model_ = nullptr; return false; }
+        for (const auto& a : adapters) {
+            // Freed with the model. It is refused here when it was made for another architecture or other layer sizes.
+            llama_adapter_lora* lora = llama_adapter_lora_init(model_, a.second.c_str());
+            if (!lora) { unload(); return false; }
+            adapters_.emplace_back(a.first, lora);
+        }
         recurrent_ = llama_model_is_recurrent(model_) || llama_model_is_hybrid(model_);
         return true;
     }
@@ -92,6 +106,8 @@ public:
     void unload() {
         if (ctx_) { llama_free(ctx_); ctx_ = nullptr; }
         if (model_) { llama_model_free(model_); model_ = nullptr; }
+        adapters_.clear();
+        adapter_.clear();
         cached_.clear();
         checkpoints_.clear();
     }
@@ -108,6 +124,8 @@ public:
                    const std::atomic<bool>& stop) {
         ChatResult r;
         if (!ctx_) { return fail(r, "the model is not loaded"); }
+        std::string wrong = use_adapter(p.adapter);
+        if (!wrong.empty()) { return fail(r, wrong); }
         const llama_vocab* vocab = llama_model_get_vocab(model_);
         auto t0 = std::chrono::steady_clock::now();
 
@@ -198,6 +216,33 @@ private:
         std::vector<uint8_t> data;  // the recurrent state alone (LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)
     };
 
+    // Puts the named adapter on (none for an empty name), in place of the one that is on; "" or why not.
+    std::string use_adapter(const std::string& name) {
+        if (name == adapter_) { return ""; }
+        llama_adapter_lora* lora = nullptr;
+        for (const auto& a : adapters_) {
+            if (a.first == name) { lora = a.second; }
+        }
+        if (!name.empty() && !lora) { return "there is no adapter named " + name; }
+        float scale = 1.0f;
+        if (llama_set_adapters_lora(ctx_, lora ? &lora : nullptr, lora ? 1 : 0, lora ? &scale : nullptr) != 0) {
+            // What is on is not known any more: the next request sets it again, from the beginning.
+            adapter_ = "?";
+            forget();
+            return "the adapter " + name + " could not be put on";
+        }
+        adapter_ = name;
+        forget();
+        return "";
+    }
+
+    // Lets go of all the context holds.
+    void forget() {
+        llama_memory_clear(llama_get_memory(ctx_), true);
+        cached_.clear();
+        checkpoints_.clear();
+    }
+
     void save_checkpoint(size_t n) {
         Checkpoint c;
         c.n = n;
@@ -262,6 +307,8 @@ private:
 
     llama_model* model_ = nullptr;
     llama_context* ctx_ = nullptr;
+    std::vector<std::pair<std::string, llama_adapter_lora*>> adapters_;  // freed with model_
+    std::string adapter_;              // the one that is on, empty for none
     std::vector<llama_token> cached_;  // the tokens the context holds, in order
     bool recurrent_ = false;           // the model has recurrent layers: see keep_prefix
     std::vector<Checkpoint> checkpoints_;  // of cached_, in order

@@ -43,6 +43,7 @@ export function appAgentHost(status: (text: string) => void, preview: (vbc2: str
     }
   }
   host.language = language
+  host.collapse = settings.useLocalModel()
   // The on-device model was trained with the language cut out of the hole writers' system prompts (LocalPrompt.ets).
   noteLocalLanguage(language)
   // Make widget plays the app's clock to check the card: off the UI thread, or a game that never rests freezes the app.

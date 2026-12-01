@@ -240,6 +240,25 @@ const run = async () => {
   // A request the model refuses (over its context) fails with its reason.
   native.replies.push({text: '', finish: 'error', error: 'the request is 20000 tokens, the model\'s context 16384'})
   await assert.rejects(local.localChatBody({messages: [{role: 'user', content: 'big'}]}), /20000 tokens/)
+  // Which adapter answers: a change of what exists, what failed, neither; and only one the release has.
+  {
+    const {adapterFor, withAdapter, LOCAL_MODEL} = local
+    const ask = user => [{role: 'system', content: 'You change a VERA-L program as the person asks.'}, {role: 'user', content: user}]
+    const both = [{name: 'refine'}, {name: 'repair'}]
+    const change = ask('The program:\nx\n\nThe change asked for now: Rename it'), broken = ask('The change: Rename it\n\nfailed validation:\n3:1 E2019 no\n\nRepair the failed source')
+    assert.equal(adapterFor(change, both), 'refine')
+    assert.equal(adapterFor(broken, both), 'repair')
+    assert.equal(adapterFor(ask('Add a section'), both), '')
+    assert.equal(adapterFor(change, []), '', 'a release without adapters')
+    assert.equal(adapterFor(broken, [{name: 'refine'}]), '', 'one without this one')
+    const n = native.params.length
+    native.replies.push({text: 'ok'})
+    await local.localChatBody({messages: change})
+    assert.equal(native.params[n].adapter, '', 'the release the phone uses has none, so none is asked for')
+    const r = withAdapter(Object.assign(Object.create(Object.getPrototypeOf(LOCAL_MODEL)), LOCAL_MODEL, {adapters: []}), 'refine', 10, 'ab')
+    assert.deepEqual(r.adapters.map(x => [x.name, x.bytes, x.file]), [['refine', 10, LOCAL_MODEL.name + '-refine-lora.gguf']])
+  }
+  console.log('local-model: a change and a repair are sent to their adapters')
   console.log('local-model: all cases pass')
 }
 run().catch(e => { console.error(e); process.exit(1) })

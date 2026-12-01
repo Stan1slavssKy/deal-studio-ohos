@@ -15,8 +15,13 @@
  * recurrent, up to the last checkpoint inside it: llama_chat.h). Cancelling the request being
  * written stops it between tokens; a cancelled request still waiting never starts.
  *
- * The model file (529 MB) is not in the HAP. downloadLocalModel fetches it once from the release into
- * {filesDir}/models and checks its size and SHA-256 before it is used.
+ * A release may have LoRA adapters over its model ('refine', 'repair': LocalModelRelease.adapters). Which one a request is
+ * answered with is read off the request, as vera-tuning reads an example into its set (adapterFor): one changes what
+ * exists, one mends what failed, and the model alone answers the rest. llama_chat.h keeps no prompt across a change of
+ * adapter, so the first repair after a section reads its whole prompt again.
+ *
+ * The model file (529 MB) is not in the HAP, nor are its adapters. downloadLocalModel fetches them once from the release
+ * into {filesDir}/models and checks the size and SHA-256 of each before any is used.
  */
 
 import { common } from '@kit.AbilityKit'
@@ -25,9 +30,20 @@ import { cryptoFramework } from '@kit.CryptoArchitectureKit'
 import { fileIo as fs } from '@kit.CoreFileKit'
 import { nativeChatInit, nativeChatRun, nativeChatStop, NativeChatReply } from './LlamaEngine'
 import { localMessages, describeRequest } from './LocalPrompt'
+import { withSignatures } from './LocalSignatures'
+import { withCallHints } from './LocalCallHints'
 import { renderQwenPrompt, parseQwenReply, renderQwen35Prompt, parseQwen35Reply, shownSoFar, QwenReply } from './QwenTemplate'
 import { LOCAL_MODEL_NAME } from './SettingsStore'
 import { OperationCancellation, isCancelled, cancellationError, throwIfCancelled } from './OperationCancellation'
+
+/** A file of a release beside its model: an adapter, named as llamaChatRun knows it ('refine' or 'repair'). */
+export class LocalModelAdapter {
+  name: string = ''
+  bytes: number = 0
+  sha256: string = ''
+  file: string = ''
+  url: string = ''
+}
 
 /** A release of vera-tuning's model: where its GGUF is, how to check it, and which chat template it was trained in. */
 export class LocalModelRelease {
@@ -40,6 +56,8 @@ export class LocalModelRelease {
   sha256: string = ''
   file: string = ''
   url: string = ''
+  /** Over this very model: another model's are refused when they load. Empty when it answers every request by itself. */
+  adapters: LocalModelAdapter[] = []
 }
 
 function release(name: string, template: string, label: string, bytes: number, sha256: string): LocalModelRelease {
@@ -51,6 +69,21 @@ function release(name: string, template: string, label: string, bytes: number, s
   r.sha256 = sha256
   r.file = name + '-Q4_K_M.gguf'
   r.url = 'https://github.com/egavrin/vera-tuning/releases/download/' + name + '/' + r.file
+  return r
+}
+
+/**
+ * The release with an adapter: vera-tuning's train/run.sh writes refine-lora.gguf and repair-lora.gguf. Chain it onto the release
+ * that has them: withAdapter(release(...), 'refine', 20467968, 'sha256').
+ */
+export function withAdapter(r: LocalModelRelease, name: string, bytes: number, sha256: string): LocalModelRelease {
+  let a = new LocalModelAdapter()
+  a.name = name
+  a.bytes = bytes
+  a.sha256 = sha256
+  a.file = r.name + '-' + name + '-lora.gguf'
+  a.url = 'https://github.com/egavrin/vera-tuning/releases/download/' + r.name + '/' + name + '-lora.gguf'
+  r.adapters.push(a)
   return r
 }
 
@@ -66,7 +99,11 @@ export const LOCAL_MODEL_BYTES: number = LOCAL_MODEL.bytes
 export const LOCAL_MODEL_SHA256: string = LOCAL_MODEL.sha256
 
 /** The model's download size, as people read it: '529 MB'. */
-export function localModelSize(): string { return Math.round(LOCAL_MODEL_BYTES / 1e6).toString() + ' MB' }
+export function localModelSize(): string {
+  let bytes = LOCAL_MODEL_BYTES
+  for (let a of LOCAL_MODEL.adapters) { bytes += a.bytes }
+  return Math.round(bytes / 1e6).toString() + ' MB'
+}
 
 function renderPrompt(messages: Record<string, Object>[], tools: Object[] | null): string {
   return LOCAL_MODEL.template === 'qwen3.5' ? renderQwen35Prompt(messages, tools) : renderQwenPrompt(messages, tools)
@@ -93,10 +130,37 @@ export function initLocalModel(filesDir: string): void { filesDirectory = filesD
 
 export function localModelPath(): string { return filesDirectory + '/models/' + LOCAL_MODEL_FILE }
 
-/** The file is there and whole (downloadLocalModel checked its hash before it was given this name). */
+function adapterPath(a: LocalModelAdapter): string { return filesDirectory + '/models/' + a.file }
+
+function wholeFile(path: string, bytes: number): boolean {
+  try { return fs.statSync(path).size === bytes } catch (_e) { return false }
+}
+
+/** The files are there and whole (downloadLocalModel checked their hashes before they were given these names). */
 export function localModelPresent(): boolean {
-  if (filesDirectory.length === 0) { return false }
-  try { return fs.statSync(localModelPath()).size === LOCAL_MODEL_BYTES } catch (_e) { return false }
+  if (filesDirectory.length === 0 || !wholeFile(localModelPath(), LOCAL_MODEL_BYTES)) { return false }
+  for (let a of LOCAL_MODEL.adapters) {
+    if (!wholeFile(adapterPath(a), a.bytes)) { return false }
+  }
+  return true
+}
+
+/**
+ * The adapter a request is answered with, '' for the model alone: 'refine' when it asks for a change of what exists, 'repair'
+ * when it quotes a failure (describeRequest, which vera-tuning's export sorts its examples by too), and only when the release
+ * has that one.
+ */
+export function adapterFor(messages: Record<string, Object>[], known: LocalModelAdapter[] = LOCAL_MODEL.adapters): string {
+  let user = ''
+  for (let m of messages) {
+    if (m['role'] === 'user' && typeof m['content'] === 'string') { user = m['content'] as string }
+  }
+  let system = messages.length > 0 && messages[0]['role'] === 'system' && typeof messages[0]['content'] === 'string' ? messages[0]['content'] as string : ''
+  let turn = describeRequest(system, user).turn
+  for (let a of known) {
+    if (a.name === turn) { return a.name }
+  }
+  return ''
 }
 
 /**
@@ -205,6 +269,7 @@ function ensureLoaded(): Promise<boolean> {
   config['model_path'] = localModelPath()
   config['n_ctx'] = N_CTX
   config['n_threads'] = N_THREADS
+  for (let a of LOCAL_MODEL.adapters) { config[a.name + '_path'] = adapterPath(a) }
   lastStatus = 'Loading the on-device model'
   let started = Date.now()
   let p = nativeChatInit(JSON.stringify(config)).then((ok: boolean): boolean => {
@@ -241,12 +306,15 @@ export function localChat(payload: Record<string, Object>, onShown: (piece: stri
     let ok = await ensureLoaded()
     if (!ok) { throw new Error('The on-device model did not load') }
     throwIfCancelled(cancellation)
-    // The system prompt as the model was trained with it: the language cut out (LocalPrompt.ets).
-    let messages = localMessages(payload['messages'] as Record<string, Object>[])
+    // The system prompt as the model was trained with it: the language cut out (LocalPrompt.ets), and in its place the
+    // signatures this request may need (LocalSignatures.ets).
+    // And the phone functions found for it with the parameters they require (LocalCallHints.ets).
+    let messages = withCallHints(withSignatures(localMessages(payload['messages'] as Record<string, Object>[])))
     let tools = Array.isArray(payload['tools']) ? payload['tools'] as Object[] : null
     let toolsCallable = tools !== null && payload['tool_choice'] !== 'none'
     let params: Record<string, Object> = {}
     params['prompt'] = renderPrompt(messages, tools)
+    params['adapter'] = adapterFor(messages)
     params['max_tokens'] = Math.max(1, Math.round(numberOr(payload, 'max_tokens', DEFAULT_MAX_TOKENS)))
     params['temperature'] = numberOr(payload, 'temperature', 0.2)
     params['top_p'] = numberOr(payload, 'top_p', 0.95)
@@ -420,21 +488,18 @@ async function sha256Of(path: string): Promise<string> {
 let downloading: Promise<boolean> | null = null
 
 /**
- * Fetches the model file once, checks it and puts it in place; true when it is there afterwards. A second call while
+ * Fetches the model file and its adapters once, checks them and puts them in place; true when they are there afterwards. A second call while
  * one is running waits for it. `onStatus` hears the progress.
  */
 export function downloadLocalModel(context: common.Context, onStatus: (status: string) => void): Promise<boolean> {
   if (localModelPresent()) { return Promise.resolve(true) }
   if (downloading !== null) { return downloading }
   let say = (s: string): void => { lastStatus = s; onStatus(s); console.info('VERA-LOCAL ' + s) }
-  let run = async (): Promise<boolean> => {
-    let dir = filesDirectory + '/models'
-    try { fs.mkdirSync(dir, true) } catch (_e) {}
-    let part = localModelPath() + '.part'
+  let fetchFile = async (url: string, path: string, bytes: number, sha256: string): Promise<void> => {
+    let part = path + '.part'
     try { fs.unlinkSync(part) } catch (_e) {}
-    say('Downloading the on-device model (' + localModelSize() + ')')
     try {
-      let task = await request.downloadFile(context, { url: LOCAL_MODEL_URL, filePath: part })
+      let task = await request.downloadFile(context, { url: url, filePath: part })
       task.on('progress', (received: number, total: number): void => {
         if (total > 0) { lastStatus = 'Downloading the on-device model ' + Math.floor(received * 100 / total).toString() + '%' }
       })
@@ -443,17 +508,30 @@ export function downloadLocalModel(context: common.Context, onStatus: (status: s
         task.on('fail', (err: number): void => { reject(new Error('download failed, code ' + err.toString())) })
       })
       let size = fs.statSync(part).size
-      if (size !== LOCAL_MODEL_BYTES) {
-        throw new Error('the file is ' + size.toString() + ' bytes, not ' + LOCAL_MODEL_BYTES.toString())
-      }
+      if (size !== bytes) { throw new Error('the file is ' + size.toString() + ' bytes, not ' + bytes.toString()) }
       say('Checking the on-device model')
       let hash = await sha256Of(part)
-      if (hash !== LOCAL_MODEL_SHA256) { throw new Error('its SHA-256 is ' + hash + ', not the release\'s') }
-      fs.renameSync(part, localModelPath())
+      if (hash !== sha256) { throw new Error('its SHA-256 is ' + hash + ', not the release\'s') }
+      fs.renameSync(part, path)
+    } catch (e) {
+      try { fs.unlinkSync(part) } catch (_e) {}
+      throw e as Error
+    }
+  }
+  let run = async (): Promise<boolean> => {
+    let dir = filesDirectory + '/models'
+    try { fs.mkdirSync(dir, true) } catch (_e) {}
+    say('Downloading the on-device model (' + localModelSize() + ')')
+    try {
+      if (!wholeFile(localModelPath(), LOCAL_MODEL_BYTES)) {
+        await fetchFile(LOCAL_MODEL_URL, localModelPath(), LOCAL_MODEL_BYTES, LOCAL_MODEL_SHA256)
+      }
+      for (let a of LOCAL_MODEL.adapters) {
+        if (!wholeFile(adapterPath(a), a.bytes)) { await fetchFile(a.url, adapterPath(a), a.bytes, a.sha256) }
+      }
       say('On-device model downloaded')
       return true
     } catch (e) {
-      try { fs.unlinkSync(part) } catch (_e) {}
       say('The on-device model did not download: ' + (e as Error).message)
       return false
     } finally {

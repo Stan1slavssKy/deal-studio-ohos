@@ -29,6 +29,7 @@ import { withoutWidgetRequests } from '../vera/ProjectText'
 import { consent } from '../vera/VeraConsentStore'
 import { describeCatalogForPrompt } from '../vera/VeraUiCatalog'
 import { ensureUiEmbeddings } from '../vera/VeraUiIndex'
+import { setRequestIndexText } from '../vera/LocalSignatures'
 import { ensureCapabilities, prepareCapabilityEmbeddings } from '../vera/VeraCapabilities'
 import { loadCatalogFile } from '../vera/VeraCatalogFile'
 import { modelSupportNote } from '../vera/VeraEmbeddings'
@@ -989,6 +990,12 @@ export struct GeneratePage {
         this.worldGuide = worldGuide
       } catch (e) {
         console.warn('VERA-SURFACE no world guide, 3D is written flat: ' + (e as Error).message)
+      }
+      try {
+        // What the on-device model's signatures are picked by (LocalSignatures.ets); nothing else reads it.
+        setRequestIndexText(await loadRawfileText(mgr, 'local-requests.json'))
+      } catch (e) {
+        console.warn('VERA-LOCAL no request index: ' + (e as Error).message)
       }
       if (this.disposed) { return }
       this.promptTemplate = skill

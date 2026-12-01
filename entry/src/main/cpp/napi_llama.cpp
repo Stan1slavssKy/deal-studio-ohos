@@ -597,13 +597,15 @@ struct ChatInitWork {
     napi_async_work work = nullptr;
     napi_deferred deferred = nullptr;
     std::string model_path;
+    // Name and path of each adapter, from the config's refine_path and repair_path.
+    std::vector<std::pair<std::string, std::string>> adapters;
     int n_ctx = 16384;
     int n_threads = 4;
     bool ok = false;
 };
 
-// llamaChatInit(configJson: string): Promise<boolean> -- config: { model_path, n_ctx, n_threads }. Loads again only when
-// the path, context or threads differ from what is loaded.
+// llamaChatInit(configJson: string): Promise<boolean> -- config: { model_path, n_ctx, n_threads, refine_path?, repair_path? }.
+// Loads again only when the paths, context or threads differ from what is loaded. false when any of the files does not load.
 static napi_value LlamaChatInit(napi_env env, napi_callback_info info) {
     napi_value promise;
     auto* job = new ChatInitWork();
@@ -617,6 +619,10 @@ static napi_value LlamaChatInit(napi_env env, napi_callback_info info) {
         job->model_path = json_string(env, config, "model_path");
         job->n_ctx = json_int(env, config, "n_ctx", 16384);
         job->n_threads = json_int(env, config, "n_threads", 4);
+        for (const char* adapter : {"refine", "repair"}) {
+            std::string path = json_string(env, config, (std::string(adapter) + "_path").c_str());
+            if (!path.empty()) { job->adapters.emplace_back(adapter, path); }
+        }
     }
 #endif
     napi_value name;
@@ -627,9 +633,10 @@ static napi_value LlamaChatInit(napi_env env, napi_callback_info info) {
             auto* j = static_cast<ChatInitWork*>(data);
             static std::string loaded_key;
             std::string key = j->model_path + "|" + std::to_string(j->n_ctx) + "|" + std::to_string(j->n_threads);
+            for (const auto& a : j->adapters) { key += "|" + a.first + "=" + a.second; }
             std::lock_guard<std::mutex> lock(g_chat_mutex);
             if (g_chat.loaded() && loaded_key == key) { j->ok = true; return; }
-            j->ok = !j->model_path.empty() && g_chat.load(j->model_path, j->n_ctx, j->n_threads);
+            j->ok = !j->model_path.empty() && g_chat.load(j->model_path, j->n_ctx, j->n_threads, j->adapters);
             loaded_key = j->ok ? key : "";
 #endif
         },
@@ -684,7 +691,7 @@ static void set_string(napi_env env, napi_value obj, const char* key, const std:
 
 // llamaChatRun(paramsJson: string, onPiece: (piece: string) => void): Promise<{text, finish, error, inputTokens,
 // cachedTokens, outputTokens, prefillMs, decodeMs}> -- params: { prompt (already in the chat template), max_tokens,
-// temperature, top_p, seed }. The text in the result is the whole reply; the pieces are only for showing progress,
+// temperature, top_p, seed, adapter? ('refine' or 'repair'; '' or none for the model alone) }. The text in the result is the whole reply; the pieces are only for showing progress,
 // and one may arrive after the promise has settled.
 static napi_value LlamaChatRun(napi_env env, napi_callback_info info) {
     napi_value promise;
@@ -697,6 +704,7 @@ static napi_value LlamaChatRun(napi_env env, napi_callback_info info) {
     if (argc >= 1) {
         napi_value params = parse_json(env, arg_string(env, args[0]));
         job->params.prompt = json_string(env, params, "prompt");
+        job->params.adapter = json_string(env, params, "adapter");
         job->params.max_tokens = json_int(env, params, "max_tokens", 2048);
         job->params.temperature = static_cast<float>(json_double(env, params, "temperature", 0.2));
         job->params.top_p = static_cast<float>(json_double(env, params, "top_p", 0.95));

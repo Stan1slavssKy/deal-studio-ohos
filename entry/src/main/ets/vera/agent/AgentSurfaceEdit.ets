@@ -15,6 +15,7 @@ import { checkSurfaceProgram, checkWorldProgram, surfaceLanguage, worldLanguage,
 import { SCENE_GUIDE } from './AgentScene'
 import { applyRepair } from '../VeraRepair'
 import { compileVeraSource, CompileError } from '../VeraCompiler'
+import { collapseState, fillState, PASSTHROUGH_RULE } from '../LocalPassthrough'
 import { smokeRun } from '../VeraSmoke'
 import { playSurface } from '../VeraSurfacePlay'
 
@@ -36,6 +37,8 @@ export function isWholeGame(source: string): boolean {
   return source.indexOf('ui.Surface("fill"') >= 0
 }
 
+const WHOLE_STATE_RULE: string = 'A new field of AppState is added to the class, to init() and to every object literal that builds an AppState.'
+
 const CHANGE_RULES: string = 'Make the change asked for, and nothing else: keep every other behaviour, the look, and the ' +
   'names and types of the state fields that stay. Answer with edits, not the whole program. Write one block per change:\n' +
   '<<<<<<< SEARCH\n' +
@@ -44,7 +47,7 @@ const CHANGE_RULES: string = 'Make the change asked for, and nothing else: keep 
   'the lines that replace them\n' +
   '>>>>>>> REPLACE\n' +
   'Each SEARCH part must match exactly one place in the program: copy whole lines, with enough of them to be unique. ' +
-  'A new field of AppState is added to the class, to init() and to every object literal that builds an AppState. ' +
+  WHOLE_STATE_RULE + ' ' +
   'Write nothing outside the blocks. Only when most of the program has to change, answer with the whole program instead. ' +
   'If the change cannot be made on this phone at all -- it needs a live camera picture, the person\'s location, a sound or ' +
   'notification while the app is closed, data the phone does not give the app -- answer only <cannot>one short sentence for ' +
@@ -145,8 +148,11 @@ export async function editSurfaceProgram(source: string, change: string, prompt:
     (out.game ? surfaceLanguage(host.language, host.surfaceGuide) : host.language + SCENE_GUIDE + SCENE_IN_PROGRAM))
   let check: (source: string) => string = out.plain ? checkPlainProgram :
     (out.world ? checkWorldProgram : (out.game ? checkSurfaceProgram : checkSceneProgram))
-  let asked = 'The program:\n' + source + '\n\nIt was made for: ' + prompt + '\n\nThe change asked for now: ' + change +
-    '\n\n' + CHANGE_RULES
+  // The model on the phone edits a plain program's collapsed form (LocalPassthrough.ets); the rest are asked as they were.
+  let collapse = host.collapse && out.plain
+  let shown = collapse ? collapseState(source) : source
+  let asked = 'The program:\n' + shown + '\n\nIt was made for: ' + prompt + '\n\nThe change asked for now: ' + change +
+    '\n\n' + (collapse ? CHANGE_RULES.split(WHOLE_STATE_RULE).join(PASSTHROUGH_RULE) : CHANGE_RULES)
   for (let attempt = 0; attempt < 2 && out.source.length === 0; attempt++) {
     checkAgent(host)
     let think = attempt > 0
@@ -163,14 +169,14 @@ export async function editSurfaceProgram(source: string, change: string, prompt:
       out.failed = 'cannot: ' + out.cannot
       break
     }
-    let applied = applyRepair(source, reply)
+    let applied = applyRepair(shown, reply)
     if (applied.source.length === 0) { out.failed = 'the edits did not apply: ' + applied.error; continue }
-    let current = applied.source
+    let current = collapse ? fillState(applied.source) : applied.source
     let problem = check(current)
     if (problem.length > 0 && !host.cancelled()) {
       host.status('Playing it and fixing what broke...')
       checkAgent(host)
-      let repaired = await repairProgram(current, problem, prompt + '\n\nThe change: ' + change, system, host.askCode!, check, agentCancellation(host))
+      let repaired = await repairProgram(current, problem, prompt + '\n\nThe change: ' + change, system, host.askCode!, check, agentCancellation(host), collapse)
       checkAgent(host)
       out.rounds += repaired.rounds
       if (repaired.source.length > 0) {
