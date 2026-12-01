@@ -374,6 +374,194 @@ function extractedPage(file, start, end, bindings) {
   return new Function(...Object.keys(bindings), compiled.outputText + '; return Page')(...Object.values(bindings))
 }
 
+function runLifecycleContract() {
+  const monitor = new GenerationMonitor()
+  monitor.init('/runs', 'deepseek')
+  const records = stem => (disk.get('/runs/vera/' + stem + '-live.jsonl') || '').trim().split('\n').filter(Boolean).map(JSON.parse)
+  const key = 'opaque"run\\key\ncredential'
+  const realNow = Date.now
+  try {
+    Date.now = () => 1000
+    const timed = monitor.startRun('timed', 'server')
+    Date.now = () => 1042
+    monitor.endRun(timed, 'accepted')
+    assert.equal(records('server').at(-1).elapsed_ms, 42)
+  } finally { Date.now = realNow }
+  const a = monitor.startRun('first ' + key, 'local', key)
+  const b = monitor.startRun('second', 'deepseek')
+  const owner = new OperationController(a)
+  const {PredicateCancellation} = loadVera('OperationCancellation')
+  const forwarded = new PredicateCancellation(() => false, owner)
+  assert.equal(forwarded.generationRun, a)
+  assert.equal(new OperationController().generationRun, undefined)
+  assert.deepEqual(records('local')[0], {event: 'run_begin', id: a.runId, title: 'first [redacted]', mode: 'local', source: 'local', time: records('local')[0].time})
+  assert(Number.isFinite(Date.parse(records('local')[0].time)))
+  monitor.setMode('server')
+  const request = monitor.begin('cloud', 'plan', 'model', '1', 'prompt', undefined, key, 'server', forwarded)
+  assert.equal(records('local').at(-1).run_id, a.runId)
+  assert.equal(records('local').at(-1).mode, 'local')
+  request.end(success())
+  assert(!records('local').some(e => e.event === 'run_end'), 'model success is not run acceptance')
+  assert.equal(monitor.active.get('/runs/vera/local-live.jsonl'), 1)
+  monitor.endRun(a, 'failed', 'compile failed ' + key)
+  monitor.endRun(a, 'accepted')
+  assert.deepEqual(records('local').at(-1), {event: 'run_end', id: a.runId, outcome: 'failed', error: 'compile failed [redacted]', elapsed_ms: records('local').at(-1).elapsed_ms, time: records('local').at(-1).time})
+  assert(records('local').at(-1).elapsed_ms >= 0)
+  assert.equal(records('cloud').filter(e => e.event === 'run_end').length, 0, 'ending one overlap never ends the other')
+  monitor.publishSource('accepted source', 'server', '', new OperationController(b))
+  assert.equal(records('cloud').find(e => e.kind === 'assembled source').run_id, b.runId)
+  monitor.endRun(b, 'accepted')
+  assert.deepEqual(Object.keys(records('cloud').at(-1)).sort(), ['elapsed_ms', 'event', 'id', 'outcome', 'time'])
+  const legacy = monitor.begin('server', 'legacy', '', '', '')
+  legacy.cancel()
+  assert.equal(records('server').find(e => e.id === legacy.id).run_id, undefined)
+  assert(!JSON.stringify(records('local')).includes('credential'))
+  assert(!JSON.stringify(a).includes('credential'))
+  assert.equal(monitor.runs.size, 0)
+  for (let i = 0; i < 300; i++) monitor.endRun(monitor.startRun('bounded', 'server'), 'cancelled')
+  assert.equal(monitor.runs.size, 0, 'finished state is discarded, not retained indefinitely')
+  assert.equal(monitor.active.size, 0)
+  const retained = monitor.startRun('retain across idle requests', 'local')
+  const retainedPath = '/runs/vera/local-live.jsonl'
+  disk.set(retainedPath, disk.get(retainedPath) + ' '.repeat(4 * 1024 * 1024))
+  const before = operations.length
+  const first = monitor.begin('cloud', 'first', '', '', '', undefined, '', undefined, new OperationController(retained))
+  first.end(success())
+  const second = monitor.begin('cloud', 'retry', '', '', '', undefined, '', undefined, new OperationController(retained))
+  second.end(success())
+  assert(!operations.slice(before).some(op => op[0] === 'rename' && op[1] === retainedPath), 'open run prevents rotation between requests')
+  monitor.endRun(retained, 'cancelled')
+  const next = monitor.startRun('next', 'local')
+  assert(disk.get(retainedPath + '.1').includes(retained.runId))
+  monitor.endRun(next, 'accepted')
+  failIo = true
+  try {
+    assert.doesNotThrow(() => monitor.endRun(monitor.startRun('safe ' + key, 'server', key), 'failed', key))
+  } finally { failIo = false }
+  for (const event of ['run_begin', 'run_end']) {
+    failStringify(value => value?.event === event, () => {
+      const context = monitor.startRun('safe ' + key, 'server', key)
+      monitor.endRun(context, 'failed', key)
+    })
+    assert.equal(monitor.runs.size, 0)
+    assert.equal(monitor.active.size, 0)
+  }
+  const multiple = monitor.startRun('credential history', 'server', key)
+  const credentials = ['replacement-opaque-one', 'replacement-opaque-two']
+  for (const credential of credentials) {
+    monitor.begin('cloud', 'plan', '', '', '', undefined, credential, undefined, new OperationController(multiple)).end(success())
+  }
+  const state = monitor.runs.get(multiple.runId)
+  assert.equal(state.credentials.size, 3)
+  monitor.endRun(multiple, 'failed', [key, ...credentials].join(' '))
+  assert.equal(records('server').at(-1).error, '[redacted] [redacted] [redacted]')
+  assert.equal(state.credentials.size, 0, 'terminal releases transient credential history')
+  const overflow = monitor.startRun('credential overflow', 'server', key)
+  for (let i = 0; i < 80; i++) {
+    monitor.begin('cloud', 'plan', '', '', '', undefined, 'overflow-opaque-' + i, undefined, new OperationController(overflow)).end(success())
+  }
+  assert.equal(monitor.runs.get(overflow.runId).credentials.size, 64)
+  monitor.endRun(overflow, 'failed', key + ' overflow-opaque-0 overflow-opaque-79')
+  assert.equal(records('server').at(-1).error, 'Request failed', 'overflow suppresses the complete error instead of evicting secrets')
+  const redacted = failStringify(value => value === key, () => monitor.startRun(key, 'server', key))
+  assert.equal(redacted.title, '')
+  monitor.endRun(redacted, 'failed', key)
+  assert.equal(monitor.runs.size, 0)
+}
+
+async function pageLifecycleContract() {
+  generationMonitor.init('/page-runs', 'deepseek')
+  const records = () => [...disk].filter(([p]) => p.startsWith('/page-runs/vera/') && p.endsWith('-live.jsonl'))
+    .flatMap(([, text]) => text.trim().split('\n').filter(Boolean).map(JSON.parse))
+  const ends = context => records().filter(e => e.id === context.runId && e.event === 'run_end')
+  const Begin = extractedPage('GeneratePage.ets', '  private acceptedOperation?', '\n  private modelRequestHistory', {generationMonitor, settings, OperationController})
+  const Adopt = extractedPage('GeneratePage.ets', '  private acceptRequest(', '\n  /**', {generationMonitor, settings})
+  const page = Object.assign(new Begin(), {activeOperation: new OperationController(), mode: 'local', runId: 1,
+    settleQuestion() {}, finishMetrics() {}, originLabel: () => '', copyMetrics: x => x, metricTotals: {}, compiledSource: 'compiled',
+    pendingHistory: '', pendingRequest: '', genStartTime: Date.now()})
+  page.acceptRequest = Adopt.prototype.acceptRequest
+  const old = page.beginOperation('old')
+  const current = page.beginOperation('new')
+  assert.equal(ends(old.generationRun)[0].outcome, 'cancelled')
+  page.failOperation(old, 'stale failure')
+  page.acceptRequest(old)
+  assert.equal(ends(current.generationRun).length, 0, 'stale work cannot finish the replacement')
+  page.mode = 'server'
+  page.acceptRequest(current)
+  assert.equal(ends(current.generationRun)[0].outcome, 'accepted')
+  assert.equal(page.acceptedOperation, current)
+  assert.equal(records().find(e => e.kind === 'assembled source').run_id, current.generationRun.runId)
+  const failed = page.beginOperation('compile failure')
+  page.failOperation(failed, 'compile failed')
+  assert.equal(ends(failed.generationRun)[0].outcome, 'failed')
+  assert.equal(page.generating, false)
+  const Attempt = extractedPage('GeneratePage.ets', '  private async runAttempt(', '\n  /** The trace', {
+    generationMonitor, GenerateRequest, AttemptMetrics: class {}, MAX_RETRIES: 3, MODE_DEEPSEEK: 'deepseek',
+    appRefinementNote: () => '', repairPrompt: () => '', applyRepair: () => ({source: 'repaired', error: ''}),
+    compileVeraSource: () => { throw Error('compile validation failed') }, CompileError: class extends Error {},
+    logStep() {}, traceCompile() {}, layerOf: () => 'compile', codeOf: () => 'E1000'
+  })
+  for (const scenario of ['empty', 'request failure', 'compile retries']) {
+    page.mode = 'deepseek'
+    const operation = page.beginOperation(scenario)
+    Object.assign(page, {attempt: 1, attempts: [], runId: page.runId + 1, cancelRequested: false, systemPrompt: '', uiSelected: [],
+      makeWidget: false, previousSource: '', compiledSource: 'previous', failedSource: '', genStartTime: Date.now(),
+      beginMetricAttempt() {}, metricWork: (_run, work) => work(), recordMetricResult() {}, addToProgram() {},
+      traceEnd() {}, markMetricsPartial() {}, callCount: 0,
+      async callModel() {
+        this.callCount++
+        assert.equal(ends(operation.generationRun).length, 0, 'retries keep the run open')
+        if (scenario === 'request failure') throw Error('request failed')
+        return {text: scenario === 'empty' ? '' : 'generated program', inputTokens: 1, outputTokens: 1, finishReason: 'stop'}
+      }})
+    page.runAttempt = Attempt.prototype.runAttempt
+    await page.runAttempt('ask', '', operation)
+    assert.equal(ends(operation.generationRun).length, 1)
+    assert.equal(ends(operation.generationRun)[0].outcome, 'failed')
+    assert.equal(page.callCount, scenario === 'compile retries' ? 3 : 1)
+    assert.equal(page.compiledSource, 'previous')
+  }
+  const Structural = extractedPage('GeneratePage.ets', '  private async tryStructuralEdit(', '\n  private refineWithModel(', {
+    generationMonitor, compositionFromJson: () => ({}), editComposition: async () => ({applied: false, composition: null, note: 'fallback'})
+  })
+  Object.assign(page, {mode: 'deepseek', prepareRequest() {}, resetRunMetrics() {}, genStartTime: Date.now(),
+    refineWithModel(ask, operation) {
+      assert.equal(ask, 'fallback ask')
+      assert.equal(operation, this.activeOperation)
+      assert.equal(ends(operation.generationRun).length, 0, 'structural fallback keeps the same run open')
+      this.fallbackOperation = operation
+    }})
+  await Structural.prototype.tryStructuralEdit.call(page, 'fallback ask')
+  assert(page.fallbackOperation)
+  page.failOperation(page.fallbackOperation, 'fallback exhausted')
+  const source = fs.readFileSync(path.join(sourceRoot, 'pages/ChatPage.ets'), 'utf8')
+  const contextSource = source.slice(source.indexOf('class ChatRunContext'), source.indexOf('\n@Component\nexport struct ChatPage'))
+  const compiled = ts.transpileModule(contextSource, {compilerOptions: {target: ts.ScriptTarget.ES2020}, reportDiagnostics: true})
+  assert.equal(compiled.diagnostics.length, 0)
+  const ChatRunContext = new Function(compiled.outputText + '; return ChatRunContext')()
+  const Chat = extractedPage('ChatPage.ets', '  private createRun(', '\n  private stopChat()', {generationMonitor, settings, ChatRunContext})
+  const chat = Object.assign(new Chat(), {nextRunId: 1, lifecycleGeneration: 1, activeRuns: [], disposed: false})
+  const a = chat.createRun('chat old'), b = chat.createRun('chat overlap')
+  a.pendingBuilds = 1
+  a.replyFinished = true
+  chat.releaseRunIfIdle(a)
+  assert.equal(ends(a.generationRun).length, 0, 'reply completion waits for queued builds')
+  a.failed = true; a.error = 'validation failed'; a.pendingBuilds = 0
+  chat.releaseRunIfIdle(a); chat.releaseRunIfIdle(a)
+  assert.equal(ends(a.generationRun).length, 1)
+  assert.equal(ends(a.generationRun)[0].outcome, 'failed')
+  assert.equal(ends(b.generationRun).length, 0)
+  b.replyFinished = true; chat.releaseRunIfIdle(b)
+  assert.equal(ends(b.generationRun)[0].outcome, 'accepted')
+  const c = chat.createRun('cancel queued')
+  c.pendingBuilds = 1
+  chat.cancelActiveRuns()
+  assert.equal(ends(c.generationRun)[0].outcome, 'cancelled')
+  c.pendingBuilds = 0; c.replyFinished = true; chat.releaseRunIfIdle(c)
+  assert.equal(ends(c.generationRun).length, 1)
+  assert.equal(generationMonitor.runs.size, 0)
+}
+
 async function sourceIntegrationContract() {
   const generated = fs.readFileSync(path.join(sourceRoot, 'pages/GeneratePage.ets'), 'utf8')
   const chat = fs.readFileSync(path.join(sourceRoot, 'pages/ChatPage.ets'), 'utf8')
@@ -386,14 +574,15 @@ async function sourceIntegrationContract() {
     .filter(e => e.event === 'begin' && e.kind === 'assembled source')
   const payload = (stem, id) => disk.get('/adopted/vera/' + stem + '-live.jsonl').trim().split('\n').map(JSON.parse)
     .filter(e => e.id === id && e.channel === 'content').map(e => e.text).join('')
-  const Adopt = extractedPage('GeneratePage.ets', '  private acceptRequest()', '\n  /**', {generationMonitor, settings})
+  const Adopt = extractedPage('GeneratePage.ets', '  private acceptRequest(', '\n  /**', {generationMonitor, settings})
   for (const [mode, stem] of [['deepseek', 'cloud'], ['local', 'local'], ['server', 'server']]) {
-    const page = Object.assign(new Adopt(), {pendingHistory: 'history', pendingRequest: 'ask', pendingBase: {}, compositionJson: 'composition',
+    const operation = new OperationController(generationMonitor.startRun('ask', mode, settings.getApiKey()))
+    const page = Object.assign(new Adopt(), {activeOperation: operation, pendingHistory: 'history', pendingRequest: 'ask', pendingBase: {}, compositionJson: 'composition',
       genStartTime: Date.now(), runId: 42, metricTotals: {}, compiledSource: 'assembled ' + mode + ' adoption-fixture-credential', mode,
       originLabel: () => 'origin', finishMetrics(run) { assert.equal(run, 42); this.finished = true },
       copyMetrics(metrics) { assert(this.finished); return metrics }})
     const count = published(stem).length
-    page.acceptRequest()
+    page.acceptRequest(operation)
     assert.equal(published(stem).length, count + 1)
     assert.equal(payload(stem, published(stem).at(-1).id), 'assembled ' + mode + ' [redacted]')
     assert.equal(page.compiledSource, 'assembled ' + mode + ' adoption-fixture-credential')
@@ -404,13 +593,13 @@ async function sourceIntegrationContract() {
     assert.equal(page.acceptedComposition, 'composition')
     assert.equal(page.acceptedOrigin, 'origin')
     failIo = true
-    try { assert.doesNotThrow(() => page.acceptRequest()) }
+    try { assert.doesNotThrow(() => page.acceptRequest(operation)) }
     finally { failIo = false }
     assert.equal(page.compiledSource, 'assembled ' + mode + ' adoption-fixture-credential')
   }
   let compiledError = false, smokeError = '', cards = 1, baseSource = 'base widget', next = 'carried final program'
   const Keep = extractedPage('GeneratePage.ets', '  private keepWidget()', '\n  private isSaved()', {
-    generationMonitor, settings, store: {getVersion: () => ({source: baseSource})},
+    generationMonitor, settings, OperationController, store: {getVersion: () => ({source: baseSource})},
     hasWidgetFunction: text => text.includes('widget'), carryWidget: () => next,
     compileVeraSource() { if (compiledError) throw Error('fixture compilation'); return {vbc2: 'carried bytecode'} },
     smokeRun: () => smokeError
@@ -424,6 +613,25 @@ async function sourceIntegrationContract() {
   assert.equal(kept.compiledSource, next)
   assert.equal(kept.generatedSource, next)
   assert.equal(kept.compiledVbc2, 'carried bytecode')
+  const acceptedContext = generationMonitor.startRun('accepted before carry', 'local')
+  generationMonitor.endRun(acceptedContext, 'accepted')
+  const carried = keep()
+  carried.acceptedOperation = new OperationController(acceptedContext)
+  carried.mode = 'server'
+  const livePath = '/adopted/vera/local-live.jsonl'
+  disk.set(livePath, disk.get(livePath) + ' '.repeat(4 * 1024 * 1024))
+  carried.keepWidget()
+  const preserved = disk.get(livePath).trim().split('\n').map(JSON.parse)
+  assert(disk.get(livePath + '.1').includes(acceptedContext.runId), 'original run has rotated out')
+  assert.deepEqual(preserved.map(e => e.event), ['run_begin', 'begin', 'delta', 'end', 'run_end'])
+  assert.equal(preserved[0].title, 'Preserve widget')
+  assert.equal(preserved[0].mode, 'local')
+  assert.equal(preserved[1].run_id, preserved[0].id)
+  assert.notEqual(preserved[0].id, acceptedContext.runId)
+  assert.equal(preserved.at(-1).id, preserved[0].id)
+  assert.equal(preserved.at(-1).outcome, 'accepted')
+  assert.equal(carried.acceptedOperation.generationRun, acceptedContext, 'preservation never mutates the accepted run')
+  assert(!preserved.some(e => e.run_id === acceptedContext.runId), 'no orphan link into an archived run')
   const keptWithoutIo = keep()
   failIo = true
   try { assert.equal(keptWithoutIo.keepWidget(), false) }
@@ -458,7 +666,7 @@ async function sourceIntegrationContract() {
     chatMode = mode; modeReads = 0
     generationMonitor.setMode(mode)
     let marker = disk.get('/adopted/vera/generation-mode.json')
-    const run = {pendingBuilds: 0, active: true}, msg = {appState: 'building', source: ''}
+    const run = {pendingBuilds: 0, active: true, generationRun: generationMonitor.startRun('ask', mode)}, msg = {appState: 'building', source: ''}
     const page = Object.assign(new Chat(), {buildQueue: Promise.resolve(), skillPrompt: '', isRunActive: r => r.active,
       loadResources: async () => {
         if (changeMode) {
@@ -487,7 +695,8 @@ async function sourceIntegrationContract() {
       assert.equal(published(route).length, before[route] + (route === stem && success && !withoutIo ? 1 : 0),
         `${mode} ${changeMode} ${scenario}: ${route}`)
     }
-    assert.equal(modeReads, scenario === 'queued stale' ? 0 : 1, 'only active builds snapshot the generation mode once')
+    assert.equal(modeReads, 0, 'queued builds inherit their turn mode instead of reading mutable settings')
+    generationMonitor.endRun(run.generationRun, 'accepted')
     assert.equal(disk.get('/adopted/vera/generation-mode.json'), marker, 'publication never changes the global mode marker')
     if (success) {
       if (!withoutIo) assert.equal(payload(stem, published(stem).at(-1).id), msg.source)
@@ -791,6 +1000,55 @@ async function engineContract() {
   assert.equal(events('local').at(-1).status, 'error')
   assertSequence(forId('local', events('local').at(-1).id))
   assert(![...disk].filter(([p]) => /live\.jsonl|prompt\.txt/.test(p)).some(([, text]) => text.includes('fixture-opaque-credential')))
+  const context = generationMonitor.startRun('owned cloud', 'local', settings.getApiKey())
+  const correlated = new OperationController(context)
+  const indexOwned = clients.length
+  settings.setMode('server')
+  const owned = observed(engine.extractSketch('system', 'owned', () => {}, false, correlated))
+  await until(() => clients[indexOwned]?.body)
+  const ownedBegin = events('local').findLast(e => e.event === 'begin')
+  assert.equal(ownedBegin.run_id, context.runId, 'cloud worker inherits the run context')
+  assert.equal(ownedBegin.source, 'cloud', 'transport source and run route are independent')
+  clients[indexOwned].emit(sse({content: 'success'}, 'stop')); clients[indexOwned].finish()
+  assert.equal((await owned).value, 'success')
+  assert.equal(correlated.isCancelled(), false, 'worker cleanup does not cancel the owner')
+  assert(!events('local').some(e => e.id === context.runId && e.event === 'run_end'), 'worker cleanup does not end the run')
+  generationMonitor.endRun(context, 'failed', 'compile validation failed')
+  assert.equal(events('local').at(-1).outcome, 'failed')
+  const localContext = generationMonitor.startRun('owned native', 'deepseek')
+  nativeGenerate = () => ({text: 'owned native', inputTokens: 1, outputTokens: 1})
+  local.generate(new GenerateRequest(), () => {}, new OperationController(localContext))
+  assert.equal(events('cloud').findLast(e => e.event === 'begin').run_id, localContext.runId)
+  assert.equal(events('cloud').findLast(e => e.event === 'begin').source, 'local')
+  generationMonitor.endRun(localContext, 'accepted')
+  const cancelledContext = generationMonitor.startRun('cancel owned', 'deepseek')
+  const cancelledOwner = new OperationController(cancelledContext)
+  cancelledOwner.onCancel(() => generationMonitor.endRun(cancelledContext, 'cancelled'))
+  const cancelledIndex = clients.length
+  const stopped = observed(engine.extractSketch('system', 'cancel', () => {}, false, cancelledOwner))
+  await until(() => clients[cancelledIndex]?.body)
+  cancelledOwner.cancel()
+  assert.equal((await stopped).error.name, 'OperationCancelledError')
+  clients[cancelledIndex].finish(); await wait()
+  assert.equal(events('cloud').filter(e => e.id === cancelledContext.runId && e.event === 'run_end').length, 1)
+  assert.equal(generationMonitor.runs.size, 0)
+  const original = 'original-opaque-engine-token'
+  const replacement = 'replacement"opaque\\engine\ntoken'
+  settings.setApiKey(original)
+  const replacedContext = generationMonitor.startRun('replacement credential failure', 'deepseek', original)
+  settings.setApiKey(replacement)
+  const replacedIndex = clients.length
+  const replaced = observed(engine.generate(new GenerateRequest(), () => {}, undefined, new OperationController(replacedContext)))
+  await until(() => clients[replacedIndex]?.body)
+  clients[replacedIndex].emit(JSON.stringify({error: {message: 'provider echoed ' + replacement}}))
+  clients[replacedIndex].finish(500)
+  const replacedResult = await replaced
+  assert(replacedResult.error.message.includes(replacement), 'caller receives the original engine error')
+  generationMonitor.endRun(replacedContext, 'failed', replacedResult.error.message)
+  const replacedEnd = events('cloud').find(e => e.id === replacedContext.runId && e.event === 'run_end')
+  assert.equal(replacedEnd.error, 'Provider server error (500) -- provider echoed [redacted]')
+  assert(!JSON.stringify(replacedEnd).includes('opaque'))
+  assert.equal(generationMonitor.runs.size, 0)
 }
 
 async function serverContract() {
@@ -847,11 +1105,23 @@ async function serverContract() {
   assert.equal(events('server').at(-1).error, 'network cause [redacted]')
   assert.equal(rejected.compileErrors, 'Request failed: network cause ' + key)
   assert(!JSON.stringify(events('server')).includes(key))
+  const context = generationMonitor.startRun('owned server', 'server', key)
+  const correlated = page()
+  correlated.operation.generationRun = context
+  correlated.acceptRequest = operation => generationMonitor.endRun(operation.generationRun, 'accepted')
+  settings.setMode('local')
+  const correlatedResult = correlated.doServerGenerate()
+  const begin = events('server').findLast(e => e.event === 'begin')
+  assert.equal(begin.run_id, context.runId, 'server begin inherits the explicit owner')
+  response({responseCode: 200, result: JSON.stringify({source: 'server source', bytecode: 'bytecode'})})
+  await correlatedResult
+  assert.equal(events('server').find(e => e.event === 'run_end' && e.id === context.runId).outcome, 'accepted')
+  assert.equal(generationMonitor.runs.size, 0)
   assert(!fs.readFileSync(path.join(sourceRoot, 'vera/GenerationMonitor.ets'), 'utf8').includes('LocalModel'))
 }
 
 ;(async () => {
-  await monitorContract(); assembledSourceContract(); await sourceIntegrationContract(); await streamRedactionContract(); await engineContract(); await serverContract()
+  await monitorContract(); assembledSourceContract(); runLifecycleContract(); await pageLifecycleContract(); await sourceIntegrationContract(); await streamRedactionContract(); await engineContract(); await serverContract()
   assert.equal(handles.size, 0)
-  console.log('generation-monitor-check ok: mode marker, routing snapshot, UTF-8, buffering, rotation, fail-open, split-token redaction, bounded per-channel state, source fidelity, overlapping HTTP, cancellation, native and server lifecycle')
+  console.log('generation-monitor-check ok: explicit run lifecycle/correlation, exact events, retry/fallback ownership, stale isolation, bounded state, mode binding, retained rotation, fail-open redaction, UTF-8, source fidelity, overlapping HTTP, cancellation, native and server lifecycle')
 })().catch(error => { console.error(error); process.exitCode = 1 })

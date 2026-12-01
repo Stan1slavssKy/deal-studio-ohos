@@ -7,6 +7,7 @@ import { loadRawfileText } from '../vera/LlamaEngine'
 import { logMark, logStep, initTrace } from '../vera/VeraTiming'
 import { settings } from '../vera/SettingsStore'
 import { generationMonitor } from '../vera/GenerationMonitor'
+import { GenerationRunContext } from '../vera/OperationCancellation'
 import { consent } from '../vera/VeraConsentStore'
 import { describeCatalogForPrompt } from '../vera/VeraUiCatalog'
 import { ensureCapabilities } from '../vera/VeraCapabilities'
@@ -445,11 +446,15 @@ class ChatRunContext implements OperationCancellation {
   cancelled: boolean = false
   replyFinished: boolean = false
   pendingBuilds: number = 0
+  failed: boolean = false
+  error: string = ''
+  readonly generationRun: GenerationRunContext
   private cancelCallbacks: (() => void)[] = []
 
-  constructor(id: number, pageGeneration: number) {
+  constructor(id: number, pageGeneration: number, context: GenerationRunContext) {
     this.id = id
     this.pageGeneration = pageGeneration
+    this.generationRun = context
   }
 
   isCancelled(): boolean {
@@ -522,8 +527,10 @@ export struct ChatPage {
     return !run.cancelled && this.isPageActive(run.pageGeneration)
   }
 
-  private createRun(): ChatRunContext {
-    let run = new ChatRunContext(this.nextRunId++, this.lifecycleGeneration)
+  private createRun(prompt: string): ChatRunContext {
+    let context = generationMonitor.startRun(prompt, settings.getMode(), settings.getApiKey())
+    let run = new ChatRunContext(this.nextRunId++, this.lifecycleGeneration, context)
+    run.onCancel((): void => { generationMonitor.endRun(context, 'cancelled') })
     this.activeRuns.push(run)
     this.canStop = true
     return run
@@ -531,6 +538,8 @@ export struct ChatPage {
 
   private releaseRunIfIdle(run: ChatRunContext): void {
     if (run.cancelled || (run.replyFinished && run.pendingBuilds === 0)) {
+      generationMonitor.endRun(run.generationRun, run.cancelled ? 'cancelled' : (run.failed ? 'failed' : 'accepted'),
+        run.failed && !run.cancelled ? run.error : undefined)
       this.activeRuns = this.activeRuns.filter((item: ChatRunContext): boolean => item.id !== run.id)
     }
     if (!this.disposed) { this.canStop = this.activeRuns.length > 0 }
@@ -881,6 +890,8 @@ export struct ChatPage {
     if (parsed.error.length > 0) {
       msg.appState = APP_FAILED
       msg.error = parsed.error
+      run.failed = true
+      run.error = parsed.error
       msg.appDescription = ''
     } else if (parsed.describing || parsed.appDescription.length > 0) {
       msg.appState = APP_DESCRIBING
@@ -915,7 +926,7 @@ export struct ChatPage {
   private async send(): Promise<void> {
     let text = this.draft.trim()
     if (this.disposed || text.length === 0 || this.busy) { return }
-    let run = this.createRun()
+    let run = this.createRun(text)
     this.busy = true
     let references = this.referenceSnapshots()
     let captured = false
@@ -928,6 +939,8 @@ export struct ChatPage {
       return
     } finally {
       if (!captured) {
+        run.failed = true
+        run.error = this.isRunActive(run) ? this.status || 'Could not capture app state' : 'App state changed'
         if (this.isRunActive(run)) { this.busy = false }
         run.replyFinished = true
         this.releaseRunIfIdle(run)
@@ -995,6 +1008,7 @@ export struct ChatPage {
       logMark('chat-reply-done')
       console.info('VERA-CHAT reply: ' + raw)
       let parsed = parseReply(raw, true)
+      if (parsed.error.length > 0) { run.failed = true; run.error = parsed.error }
       this.apply(reply, parsed, run)
       if (started && parsed.error.length > 0) {
         // The rest of the reply broke the marker (a second one, say). The
@@ -1005,6 +1019,8 @@ export struct ChatPage {
         this.startWidget(reply, parsed, references, context, run)
       }
     } catch (e) {
+      run.failed = true
+      run.error = (e as Error).message
       if (this.isRunActive(run)) {
         this.status = (e as Error).message
         if (reply.appState === APP_DESCRIBING) {
@@ -1057,6 +1073,8 @@ export struct ChatPage {
       if (target === undefined) {
         reply.appState = APP_FAILED
         reply.error = 'The selected app is unavailable. Specify an existing app.'
+        run.failed = true
+        run.error = reply.error
         return
       }
       context.parentMessageId = target.messageId
@@ -1085,7 +1103,7 @@ export struct ChatPage {
       try {
         // A run can be cancelled while it waits behind another widget build.
         if (!this.isRunActive(run) || msg.appState === APP_FAILED) { return }
-        generationMode = settings.getMode()
+        generationMode = run.generationRun.mode
         startedAt = Date.now()
         logMark('widget-build-start')
         await this.loadResources(run.pageGeneration)
@@ -1165,7 +1183,7 @@ export struct ChatPage {
         try {
           if (startedAt > 0 && this.isRunActive(run)) {
             if (msg.appState === APP_READY) {
-              generationMonitor.publishSource(msg.source, generationMode, settings.getApiKey())
+              generationMonitor.publishSource(msg.source, generationMode, settings.getApiKey(), run)
             }
             msg.widgetMs = Date.now() - startedAt
             // After appState: the renderer has already been handed the finished program.
@@ -1177,6 +1195,7 @@ export struct ChatPage {
             this.persist()
           }
         } finally {
+          if (msg.appState === APP_FAILED) { run.failed = true; run.error = msg.error }
           run.pendingBuilds--
           this.releaseRunIfIdle(run)
         }

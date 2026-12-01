@@ -642,6 +642,7 @@ export class DeepSeekEngine {
     let worker = new DeepSeekEngine()
     worker.thinking = this.thinking
     worker.ownerCancellation = cancellation
+    worker.operationCancellation = new OperationController(cancellation?.generationRun)
     worker.generating = true
     this.activeOperations.push(worker)
     return worker
@@ -1150,7 +1151,7 @@ export class DeepSeekEngine {
     let prompt = ''
     try { prompt = JSON.stringify(messages) } catch (_e) {}
     let monitor = generationMonitor.begin('cloud', kind.length > 0 ? kind : src,
-      settings.getModel(), round.toString(), prompt, maxTokens, key)
+      settings.getModel(), round.toString(), prompt, maxTokens, key, undefined, this.operationCancellation)
     turn.monitor = monitor
     let unsubscribe = this.operationCancellation.onCancel((): void => { monitor.cancel() })
     let client: http.HttpRequest | null = null

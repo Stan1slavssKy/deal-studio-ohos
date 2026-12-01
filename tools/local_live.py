@@ -71,10 +71,76 @@ def sanitize(text: str) -> str:
     return "".join(result)
 
 
+MAX_RUN_ID_CHARS = 256
+_RUN_ID = re.compile(r"[A-Za-z0-9_.:-]{1,256}\Z")
+_MODES = ("deepseek", "local", "server")
+_SOURCES = ("cloud", "local", "server")
+
+
+def valid_run_id(value: Any) -> bool:
+    return isinstance(value, str) and _RUN_ID.fullmatch(value) is not None
+
+
+def display_text(text: str, limit: int = MAX_FIELD_CHARS) -> str:
+    text = sanitize(text[:limit])
+    text = re.sub(r"\b(?:Bearer|Basic)\s+[^\s\"'\\\\]+", "[redacted]", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bsk-[A-Za-z0-9_-]+", "[redacted]", text)
+    text = re.sub(r"(authorization[\"']?\s*[:=]\s*[\"']?)[^\r\n\"']+", r"\1[redacted]", text, flags=re.IGNORECASE)
+    return text if len(text) <= limit else text[:limit - len(TRUNCATION_MARKER)] + TRUNCATION_MARKER
+
+
+def valid_run_event(event: dict[str, Any]) -> bool:
+    if not valid_run_id(event.get("id")) or not isinstance(event.get("time"), str):
+        return False
+    if "seq" in event and (type(event["seq"]) is not int or not 0 <= event["seq"] <= 10**18):
+        return False
+    if event.get("event") == "run_begin":
+        return (
+            isinstance(event.get("title"), str)
+            and event.get("mode") in _MODES and event.get("source") in _SOURCES
+        )
+    if event.get("event") != "run_end" or event.get("outcome") not in ("accepted", "failed", "cancelled"):
+        return False
+    if "error" in event and not isinstance(event["error"], str):
+        return False
+    elapsed = event.get("elapsed_ms")
+    return "elapsed_ms" not in event or (
+        isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool)
+        and 0 <= elapsed <= 10**18 and math.isfinite(elapsed)
+    )
+
+
+def valid_request_context(event: dict[str, Any]) -> bool:
+    return (
+        ("run_id" not in event or valid_run_id(event["run_id"]))
+        and ("mode" not in event or event["mode"] in _MODES)
+    )
+
+
+@dataclass
+class Run:
+    sequence: int
+    run_id: str
+    title: str
+    mode: str
+    source: str
+    time_label: str
+    outcome: str = ""
+    error: str = ""
+    elapsed_ms: float | None = None
+    code: str = ""
+    artifact_sequence: int = 0
+    has_output: bool = False
+    interrupted: bool = False
+
+
 @dataclass
 class Request:
     sequence: int
     request_id: str = ""
+    run_id: str = ""
+    mode: str = ""
+    history_sequence: int = 0
     kind: str = ""
     turn: str = ""
     source: str = "local"
@@ -169,14 +235,22 @@ class _JsonRequest:
 
 
 class LiveStore:
-    def __init__(self, max_requests: int = 200) -> None:
-        if max_requests < 1:
+    def __init__(self, max_requests: int = 200, max_runs: int = 200) -> None:
+        if type(max_requests) is not int or max_requests < 1:
             raise ValueError("max_requests must be positive")
+        if type(max_runs) is not int or max_runs < 1:
+            raise ValueError("max_runs must be positive")
         self.max_requests = max_requests
+        self.max_runs = max_runs
         self.requests: list[Request] = []
+        self.runs: list[Run] = []
+        self._runs: dict[str, Run] = {}
+        self._history_sequence = 0
         self.current: Request | None = None
         self.revision = 0
         self.connection = "Waiting for source"
+        self.active_mode = ""
+        self.history_complete = True
         self._sequence = 0
         self._ids: dict[str, _JsonRequest] = {}
         self._generation = 0
@@ -199,6 +273,20 @@ class LiveStore:
         text = sanitize(text)
         if self.connection != text:
             self.connection = text
+            self.revision += 1
+
+    def set_active_mode(self, mode: str) -> None:
+        if mode not in ("", *_MODES):
+            raise ValueError("active_mode must be empty or a known generation mode")
+        if self.active_mode != mode:
+            self.active_mode = mode
+            self.revision += 1
+
+    def set_history_complete(self, complete: bool) -> None:
+        if type(complete) is not bool:
+            raise ValueError("history_complete must be a boolean")
+        if self.history_complete != complete:
+            self.history_complete = complete
             self.revision += 1
 
     def _interrupt(self) -> None:
@@ -234,6 +322,10 @@ class LiveStore:
             if not state.ended and state.request.finish != "interrupted":
                 state.request.finish = "interrupted"
                 state.request.ended_at = time.monotonic()
+                self.revision += 1
+        for run in self.runs:
+            if not run.outcome and not run.interrupted:
+                run.interrupted = True
                 self.revision += 1
         self._section = None
         self._ended = True
@@ -330,11 +422,67 @@ class LiveStore:
     def _count(value: Any) -> int | None:
         return value if type(value) is int and 0 <= value <= 10**18 else None
 
+    def run_by_id(self, run_id: str) -> Run | None:
+        return self._runs.get(run_id)
+
+    def _run_event(self, event: dict[str, Any]) -> None:
+        if not valid_run_event(event):
+            return
+        identity = event["id"]
+        run = self.run_by_id(identity)
+        if event["event"] == "run_begin":
+            if run is not None:
+                return
+            self._history_sequence += 1
+            run = Run(
+                sequence=self._history_sequence, run_id=identity,
+                title=display_text(event["title"], MAX_MARKER_CHARS).replace("\n", " ").replace("\t", " "),
+                mode=event["mode"], source=event["source"],
+                time_label=display_text(event["time"], MAX_MARKER_CHARS).replace("\n", " ").replace("\t", " "),
+            )
+            self.runs.append(run)
+            self._runs[identity] = run
+            if len(self.runs) > self.max_runs:
+                self.set_history_complete(False)
+            for removed in self.runs[:-self.max_runs]:
+                self._runs.pop(removed.run_id, None)
+            del self.runs[:-self.max_runs]
+            for request in self.requests:
+                if request.run_id == identity:
+                    self._update_run(request)
+        elif run is None or run.outcome:
+            return
+        else:
+            run.outcome = event["outcome"]
+            run.error = display_text(event.get("error", ""))
+            run.elapsed_ms = float(event["elapsed_ms"]) if "elapsed_ms" in event else None
+            run.interrupted = False
+        self.revision += 1
+
+    def _update_run(self, request: Request) -> None:
+        run = self.run_by_id(request.run_id)
+        if run is None:
+            return
+        if request.first_output_at is not None:
+            run.has_output = True
+        if not run.outcome:
+            run.interrupted = False
+        if (
+            request.kind == "assembled source" and request.status == "done"
+            and request.reply and "reply" not in request._truncated
+            and request.history_sequence >= run.artifact_sequence
+        ):
+            run.code = display_text(request.reply)
+            run.artifact_sequence = request.history_sequence
+
     def _remember(self, request: Request) -> None:
+        self._history_sequence += 1
+        request.history_sequence = self._history_sequence
         self.requests.append(request)
         removed = self.requests[:-self.max_requests]
         del self.requests[:-self.max_requests]
         if removed:
+            self.set_history_complete(False)
             retained = {request.sequence for request in self.requests}
             self._ids = {key: state for key, state in self._ids.items() if state.request.sequence in retained}
 
@@ -352,11 +500,15 @@ class LiveStore:
         if "seq" in event and seq is None:
             return
         action = event.get("event")
+        if action in ("run_begin", "run_end"):
+            self._run_event(event)
+            return
         if action == "begin":
             if (
                 (seq is not None and seq != 0)
                 or event.get("source") not in ("local", "cloud", "server")
                 or not all(isinstance(event.get(key), str) for key in ("kind", "model", "turn", "time", "prompt"))
+                or not valid_request_context(event)
             ):
                 return
             state = self._ids.get(identity)
@@ -370,6 +522,8 @@ class LiveStore:
             request = Request(
                 sequence=self._sequence,
                 request_id=self._metadata(identity),
+                run_id=event.get("run_id", ""),
+                mode=event.get("mode", ""),
                 source=event["source"],
                 kind=self._metadata(event["kind"]),
                 model=self._metadata(event["model"]) or None,
@@ -381,6 +535,7 @@ class LiveStore:
             request._append("prompt", event["prompt"])
             self._remember(request)
             self._ids[identity] = _JsonRequest(request, generation=self._generation, last_seq=seq)
+            self._update_run(request)
             self.current = request
             self._json_current = True
             self._section = None
@@ -431,6 +586,7 @@ class LiveStore:
             state.lengths[name] = state.lengths.get(name, 0) + len(text)
             if request._append(name, text):
                 self.revision += 1
+            self._update_run(request)
         elif action == "end":
             if not isinstance(event.get("finish"), str):
                 return
@@ -469,6 +625,7 @@ class LiveStore:
             if request.elapsed_ms is not None:
                 parts.append(f"{request.elapsed_ms:g} ms")
             request.summary = ", ".join(parts)
+            self._update_run(request)
             self.revision += 1
 
     def _body(self, text: str) -> None:

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import dataclasses
+import gzip
+import hashlib
 import json
 import os
 import re
@@ -14,7 +17,7 @@ from typing import Any
 from unittest.mock import patch
 
 from local_live import MAX_MARKER_CHARS, LiveStore
-from local_live_source import PHONE_DIR, PhoneSource, _Bookmark, _MAX_JSON_LINE, _MAX_JSON_SCAN
+from local_live_source import PHONE_DIR, PhoneSource, _Bookmark, _MAX_JSON_LINE, _MAX_JSON_SCAN, _MAX_OUTPUT
 
 
 LOCAL = "======== request 1 · screen · first · 12:00:00\n--- reply:\n世界\r\n".encode()
@@ -59,11 +62,11 @@ class FakeSource(PhoneSource):
         self.fail_read: int | None = None
         self.fail_header = False
         self.bad_stat = False
-        self.short_read = 65536
+        self.short_read = 512 * 1024
         self.on_read: Callable[[int, int], None] | None = None
         self.on_stat: Callable[[], None] | None = None
 
-    async def command(self, *args: str) -> bytes:
+    async def command(self, *args: str, output_limit: int = 65536) -> bytes:
         self.calls.append(args)
         self.pins.append(self.phone)
         if args == ("list", "targets"):
@@ -121,20 +124,34 @@ class FakeSource(PhoneSource):
             self.fail_read = None
             raise RuntimeError("Read failed")
         self.assert_chunk(count)
+        if count > output_limit:
+            raise AssertionError((count, output_limit))
         raw = data[offset:offset + min(count, self.short_read)]
         if self.on_read is not None and not marker:
             self.on_read(offset, count)
         return raw
 
+    async def _bulk_snapshot(self, selected: Any, snapshot: Any, offset: int, count: int, anchor: bytes = b"") -> bytes:
+        await self._require_selection(selected)
+        raw = await self._checked_read(selected.log, offset, min(count, 512 * 1024), snapshot, anchor, 512 * 1024)
+        await self._require_selection(selected)
+        return raw
+
+    async def _scan_read(self, selected: Any, snapshot: Any, start: int, count: int) -> bytes:
+        output = bytearray()
+        while len(output) < count:
+            output.extend(await self._bulk_snapshot(selected, snapshot, start + len(output), count - len(output)))
+        return bytes(output)
+
     def mode(self, mode: str) -> None:
         self.marker = json.dumps({"version": 1, "mode": mode}).encode()
 
     def assert_chunk(self, count: int) -> None:
-        if not 0 < count <= 65536:
+        if not 0 < count <= 512 * 1024:
             raise AssertionError(count)
 
 
-def event(action: str, identity: str, **fields: Any) -> bytes:
+def event(action: str, identity: object, **fields: Any) -> bytes:
     defaults: dict[str, Any] = {}
     if action == "begin":
         defaults = {"source": "local", "kind": "screen", "model": "fixture",
@@ -723,7 +740,7 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(store.requests[0].reply, "accepted code")
         self.assertGreaterEqual(min(source.offsets), len(history + artifact + latest) - _MAX_JSON_SCAN)
 
-    async def test_attach_completed_artifact_stops_in_tail_independent_of_history(self) -> None:
+    async def test_attach_completed_artifact_scans_bounded_history_in_batches(self) -> None:
         transaction = (event("begin", "old") + event("delta", "old", text="x" * 1000)
                        + event("end", "old", finish="stop"))
         artifact = (event("begin", "artifact", kind="assembled source")
@@ -747,11 +764,10 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(b"".join(output), artifact + latest)
                 self.assertEqual([request.request_id for request in store.requests], ["artifact", "latest"])
                 self.assertEqual(store.requests[0].reply, "accepted code")
-                self.assertGreaterEqual(min(source.offsets), len(history + artifact + latest) - 65536)
-                self.assertEqual(len(source.offsets), 4)
-                self.assertLessEqual(len(source.calls), 20)
+                self.assertEqual(min(source.offsets), max(0, len(history + artifact + latest) - _MAX_JSON_SCAN))
+                self.assertLessEqual(len(source.calls), 90)
                 counts.append(len(source.calls))
-        self.assertEqual(counts[0], counts[1])
+        self.assertLess(counts[0], counts[1])
 
     async def test_attach_artifact_resolves_active_delta_before_stopping(self) -> None:
         for gap in (140000, _MAX_JSON_SCAN + 65536):
@@ -813,7 +829,7 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
                 await self.poll(source, store, [])
                 self.assertEqual([request.request_id for request in store.requests], ["artifact"])
                 self.assertEqual(store.requests[0].reply, "accepted code")
-                self.assertGreaterEqual(min(source.offsets), len(history + suffix) - 65536)
+                self.assertEqual(min(source.offsets), 0)
                 self.assertEqual(len(source.offsets), 4)
 
     async def test_attach_pending_or_torn_artifact_keeps_completed_source(self) -> None:
@@ -894,6 +910,257 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
                 task.cancel()
                 with self.assertRaises(asyncio.CancelledError):
                     await task
+
+    async def test_attach_keeps_open_run_between_completed_requests(self) -> None:
+        from local_live_runs import generations
+
+        history = event("begin", "old") + event("end", "old", finish="stop")
+        active = (event("run_begin", "A", title="same", mode="local", source="local", time="now")
+                  + event("begin", "plan-A", run_id="A", prompt="x" * 75000)
+                  + event("delta", "plan-A", text="completed plan")
+                  + event("end", "plan-A", finish="stop"))
+        accepted = (event("run_begin", "B", title="same", mode="local", source="local", time="now")
+                    + event("begin", "code-B", run_id="B", kind="assembled source")
+                    + event("delta", "code-B", text="B source") + event("end", "code-B", finish="stop")
+                    + event("run_end", "B", outcome="accepted", time="later"))
+        source = FakeSource()
+        source.mode("local")
+        source.files["local-live.jsonl"] = history + active + accepted
+        store = RecordingStore()
+        output: list[bytes] = []
+        tail = (event("begin", "screen-A", run_id="A")
+                + event("delta", "screen-A", text="next request")
+                + event("run_end", "A", outcome="failed", time="later"))
+
+        def resume() -> None:
+            a, b = generations(store)
+            self.assertEqual((a.identity, a.status), ("run:A", "writing"))
+            self.assertEqual((b.identity, b.code), ("run:B", "B source"))
+            source.files["local-live.jsonl"] = history + active + accepted + tail
+
+        await self.poll(source, store, [resume], output.append)
+        self.assertEqual(b"".join(output), active + accepted + tail)
+        a, b = generations(store)
+        self.assertEqual([r.request_id for r in a.requests], ["plan-A", "screen-A"])
+        self.assertEqual((a.status, b.status), ("error", "done"))
+
+    async def test_phone_mode_updates_without_bytes_and_history_is_uncertain(self) -> None:
+        source = FakeSource()
+        source.mode("local")
+        source.files.update({"local-live.jsonl": b"", "cloud-live.jsonl": b"", "server-live.jsonl": None})
+        store = RecordingStore()
+        revisions: list[int] = []
+
+        def cloud() -> None:
+            self.assertEqual(store.active_mode, "local")
+            self.assertFalse(store.history_complete)
+            revisions.append(store.revision)
+            source.mode("deepseek")
+
+        def server() -> None:
+            self.assertEqual(store.active_mode, "deepseek")
+            self.assertGreater(store.revision, revisions[-1])
+            revisions.append(store.revision)
+            source.mode("server")
+
+        await self.poll(source, store, [cloud, server])
+        self.assertEqual(store.active_mode, "server")
+        self.assertGreater(store.revision, revisions[-1])
+        self.assertEqual(store.feeds, [])
+        source = FakeSource(all_requests=True)
+        source.mode("local")
+        source.files["local-live.jsonl"] = event("begin", "a")
+        store = RecordingStore()
+        await self.poll(source, store, [])
+        self.assertFalse(store.history_complete)
+        self.assertEqual(store.active_mode, "local")
+
+    async def test_attach_retains_two_accepted_runs_for_diff(self) -> None:
+        from local_live_runs import generations
+
+        def accepted(identity: str) -> bytes:
+            return (event("run_begin", identity, title=identity, mode="local", source="local", time="now")
+                    + event("begin", "code-" + identity, kind="assembled source", run_id=identity)
+                    + event("delta", "code-" + identity, text=identity)
+                    + event("end", "code-" + identity, finish="stop")
+                    + event("run_end", identity, outcome="accepted", time="later"))
+
+        source = FakeSource()
+        source.mode("local")
+        source.files["local-live.jsonl"] = accepted("old") + accepted("prior") + accepted("latest")
+        store = RecordingStore()
+        output: list[bytes] = []
+        await self.poll(source, store, [], output.append)
+        self.assertEqual(b"".join(output), accepted("prior") + accepted("latest"))
+        prior, latest = generations(store)
+        self.assertEqual((prior.previous_code, prior.baseline_known), (None, False))
+        self.assertEqual((latest.previous_code, latest.baseline_known), ("prior", True))
+
+    async def test_run_attach_includes_latest_and_accepted_enclosing_runs(self) -> None:
+        from local_live_runs import generations
+
+        def run(action: str, identity: str, **fields: Any) -> bytes:
+            defaults = ({"title": "Same title", "mode": "local", "source": "local", "time": "now"}
+                        if action == "run_begin" else {"outcome": "accepted", "time": "later"})
+            return event(action, identity, **{**defaults, **fields})
+
+        old = run("run_begin", "old") + run("run_end", "old", outcome="failed")
+        accepted = (run("run_begin", "accepted")
+                    + event("begin", "plan", run_id="accepted") + event("end", "plan", finish="stop")
+                    + event("begin", "code", run_id="accepted", kind="assembled source")
+                    + event("delta", "code", text="accepted code") + event("end", "code", finish="stop")
+                    + run("run_end", "accepted"))
+        for latest in (run("run_begin", "latest"),
+                       run("run_begin", "latest") + run("run_end", "latest", outcome="failed"),
+                       run("run_begin", "latest") + event("begin", "new", run_id="latest", prompt="x" * 75000)):
+            with self.subTest(latest_size=len(latest)):
+                source = FakeSource()
+                source.mode("local")
+                source.files["local-live.jsonl"] = old + accepted + latest
+                store = RecordingStore()
+                output: list[bytes] = []
+                await self.poll(source, store, [], output.append)
+                self.assertEqual(b"".join(output), accepted + latest)
+                self.assertEqual([run.run_id for run in store.runs], ["accepted", "latest"])
+                self.assertEqual(generations(store)[0].code, "accepted code")
+
+    async def test_run_attach_latest_begin_differs_from_last_ended_run(self) -> None:
+        history = event("begin", "old") + event("end", "old", finish="stop")
+        accepted = (event("run_begin", "A", title="same", mode="local", source="local", time="now")
+                    + event("begin", "code", kind="assembled source", run_id="A")
+                    + event("delta", "code", text="A source") + event("end", "code", finish="stop"))
+        latest = (event("run_begin", "B", title="same", mode="local", source="local", time="now")
+                  + event("run_end", "B", outcome="failed", time="later")
+                  + event("run_end", "A", outcome="accepted", time="later"))
+        source = FakeSource()
+        source.mode("local")
+        source.files["local-live.jsonl"] = history + accepted + latest
+        store = RecordingStore()
+        output: list[bytes] = []
+        await self.poll(source, store, [], output.append)
+        self.assertEqual(b"".join(output), accepted + latest)
+        self.assertEqual([run.run_id for run in store.runs], ["A", "B"])
+
+    async def test_run_attach_rejected_artifact_cannot_hide_accepted_source(self) -> None:
+        from local_live_runs import generations
+
+        def transaction(identity: str, outcome: str) -> bytes:
+            return (event("run_begin", identity, title="same", mode="local", source="local", time="now")
+                    + event("begin", "code-" + identity, kind="assembled source", run_id=identity)
+                    + event("delta", "code-" + identity, text=identity)
+                    + event("end", "code-" + identity, finish="stop")
+                    + event("run_end", identity, outcome=outcome, time="later"))
+
+        accepted = transaction("accepted", "accepted")
+        for outcome in ("failed", "cancelled"):
+            source = FakeSource()
+            source.mode("local")
+            history = transaction("old", "accepted")
+            latest = transaction("latest", outcome)
+            source.files["local-live.jsonl"] = history + accepted + latest
+            store = RecordingStore()
+            output: list[bytes] = []
+            await self.poll(source, store, [], output.append)
+            self.assertEqual(b"".join(output), history + accepted + latest)
+            baseline, previous, failed = generations(store)
+            self.assertFalse(baseline.baseline_known)
+            self.assertTrue(previous.baseline_known)
+            self.assertEqual(previous.previous_code, "old")
+            self.assertEqual(previous.code, "accepted")
+            self.assertEqual(failed.code, "")
+            self.assertEqual(failed.previous_code, "accepted")
+
+    async def test_run_attach_resolves_context_before_early_stop_and_scan_limit(self) -> None:
+        from local_live_runs import generations
+
+        for gap in (140000, _MAX_JSON_SCAN + 65536):
+            for run_end_first in (False, True):
+                with self.subTest(gap=gap, run_end_first=run_end_first):
+                    old = event("begin", "old") + event("end", "old", finish="stop")
+                    run_begin = event("run_begin", "R", title="run", mode="local", source="local", time="now")
+                    request = event("begin", "active", run_id="R")
+                    padding = (b"x" * 1000 + b"\n") * (gap // 1001 + 1)
+                    run_end = event("run_end", "R", outcome="accepted", time="later")
+                    artifact = (event("begin", "code", run_id="R", kind="assembled source")
+                                + event("delta", "code", text="source") + event("end", "code", finish="stop"))
+                    suffix = ((run_end + artifact) if run_end_first else (artifact + run_end))
+                    suffix += event("delta", "active", text="late request delta")
+                    data = old + run_begin + request + padding + suffix
+                    source = FakeSource()
+                    source.mode("local")
+                    source.files["local-live.jsonl"] = data
+                    store = RecordingStore()
+                    output: list[bytes] = []
+                    await self.poll(source, store, [], output.append)
+                    self.assertEqual(b"".join(output), data[len(old):])
+                    generation, = generations(store)
+                    self.assertEqual((generation.status, generation.code), ("done", "source"))
+                    self.assertEqual(generation.requests[0].reply, "late request delta")
+
+    async def test_run_attach_concurrent_late_delta_does_not_cross_group(self) -> None:
+        from local_live_runs import generations
+
+        history = event("begin", "old") + event("end", "old", finish="stop")
+        active = (event("run_begin", "A", title="same", mode="local", source="local", time="now")
+                  + event("begin", "a", run_id="A") + event("delta", "a", text="A")
+                  + b"x" * 140000 + b"\n")
+        accepted = (event("run_begin", "B", title="same", mode="local", source="local", time="now")
+                    + event("begin", "b", run_id="B", kind="assembled source")
+                    + event("delta", "b", text="B source") + event("end", "b", finish="stop")
+                    + event("run_end", "B", outcome="accepted", time="later")
+                    + event("delta", "a", text=" late"))
+        source = FakeSource()
+        source.mode("local")
+        source.files["local-live.jsonl"] = history + active + accepted
+        store = RecordingStore()
+        output: list[bytes] = []
+        await self.poll(source, store, [], output.append)
+        self.assertEqual(b"".join(output), active + accepted)
+        a, b = generations(store)
+        self.assertEqual((a.code, b.code), ("", "B source"))
+        self.assertEqual([r.reply for r in a.requests], ["A late"])
+        self.assertEqual(a.status, "writing")
+
+    async def test_run_attach_scans_1_4mb_in_batches_under_five_seconds(self) -> None:
+        import time
+
+        history = (event("run_begin", "old", title="old", mode="local", source="local", time="old")
+                   + event("run_end", "old", outcome="failed", time="old")
+                   + b"x" * 1_400_000 + b"\n")
+        accepted = (event("run_begin", "R", title="run", mode="local", source="local", time="now")
+                    + event("begin", "code", run_id="R", kind="assembled source")
+                    + event("delta", "code", text="source") + event("end", "code", finish="stop")
+                    + event("run_end", "R", outcome="accepted", time="later"))
+        latest = event("run_begin", "S", title="latest", mode="local", source="local", time="now")
+        source = FakeSource()
+        source.mode("local")
+        source.files["local-live.jsonl"] = history + accepted + latest
+        store = RecordingStore()
+        output: list[bytes] = []
+        started = time.monotonic()
+        await self.poll(source, store, [], output.append)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(b"".join(output), accepted + latest)
+        self.assertEqual(min(source.offsets), 0)
+        self.assertLessEqual(len(source.calls), 40)
+
+    async def test_run_boundary_validation_matches_store_and_drops_bad_context(self) -> None:
+        from local_live_source import _json_boundary
+
+        for action in ("run_begin", "run_end"):
+            defaults = ({"title": "title", "mode": "local", "source": "local", "time": "now"}
+                        if action == "run_begin" else {"outcome": "accepted", "time": "later"})
+            valid = event(action, "R", **defaults)
+            self.assertIsNotNone(_json_boundary(valid))
+            for key, value in (("id", []), ("id", "bad\nID"), ("id", "x" * 257), ("time", []),
+                               ("seq", True), ("seq", 10**19)):
+                malformed = event(action, "R", **{**defaults, key: value}) if key != "id" else event(action, value, **defaults)
+                self.assertIsNone(_json_boundary(malformed))
+            for field in defaults:
+                malformed = event(action, "R", **{**defaults, field: []})
+                self.assertIsNone(_json_boundary(malformed))
+        for key, value in (("run_id", []), ("run_id", "bad\nID"), ("mode", []), ("mode", "unknown")):
+            self.assertIsNone(_json_boundary(event("begin", "a", **{key: value})))
 
     async def test_latest_begin_crosses_chunk_boundary(self) -> None:
         first = event("begin", "first") + event("end", "first", finish="stop")
@@ -1264,6 +1531,7 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_marker_checks_interrupt_large_backlog_between_chunks(self) -> None:
         source = FakeSource(all_requests=True)
+        source.short_read = 65536
         source.mode("local")
         local = event("begin", "local-1") + event("delta", "local-1", text="x" * 150000)
         cloud = event("begin", "cloud-1")
@@ -1338,6 +1606,175 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
                 PhoneSource("hdc", phone=phone)
 
 
+class BulkSnapshotTests(unittest.IsolatedAsyncioTestCase):
+    def frame(self, body: bytes, **changes: bytes) -> bytes:
+        fields = {
+            "before": f"10 {len(body)} 20".encode(), "after": f"10 {len(body)} 20".encode(),
+            "marker_before": base64.b64encode(b'{"version":1,"mode":"local"}'),
+            "marker_after": base64.b64encode(b'{"version":1,"mode":"local"}'),
+            "hash_before": hashlib.sha256(body).hexdigest().encode() + b"  -",
+            "hash_after": hashlib.sha256(body).hexdigest().encode() + b"  -",
+        }
+        fields.update(changes)
+        framed = (b"VERA-SNAPSHOT-1\n" + fields["before"] + b"\n" + fields["marker_before"]
+                  + b"\n" + fields["hash_before"] + b"\n" + body + b"\nVERA-SNAPSHOT-END\n"
+                  + fields["after"] + b"\n" + fields["marker_after"] + b"\n" + fields["hash_after"] + b"\n")
+        return base64.b64encode(gzip.compress(framed, compresslevel=1)) + b"\n"
+
+    def source(self, encoded: bytes) -> PhoneSource:
+        source = PhoneSource("fixture", phone="fixture")
+        self.commands: list[tuple[str, ...]] = []
+
+        async def command(*args: str, output_limit: int = 65536) -> bytes:
+            self.commands.append(args)
+            self.assertLessEqual(len(encoded), output_limit)
+            return encoded
+
+        patcher = patch.object(source, "command", command)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return source
+
+    async def test_one_command_binary_safe_snapshot_with_anchor_and_append(self) -> None:
+        from local_live_source import _Selection, _Snapshot
+
+        body = b"anchor\x00\xff\r\nVERA-SNAPSHOT-END\n" + "世界".encode()
+        selected = _Selection("local", "/fixed/local-live.jsonl", "/fixed/prompt")
+        snapshot = _Snapshot(10, len(body), 20)
+        source = self.source(self.frame(body, after=f"10 {len(body) + 99} 21".encode()))
+        result = await source._bulk_snapshot(selected, snapshot, 6, len(body) - 6, b"anchor")
+        self.assertEqual(result, body[6:])
+        self.assertEqual(len(self.commands), 1)
+        self.assertIn("sha256sum", self.commands[0][-1])
+        self.assertIn("gzip -1 | base64", self.commands[0][-1])
+
+    async def test_rejects_rewrites_rotation_mode_and_anchor_changes(self) -> None:
+        from local_live_source import _FileChanged, _ModeChanged, _Selection, _Snapshot
+
+        body = b"anchor-payload"
+        selected = _Selection("local", "/fixed/local-live.jsonl", "/fixed/prompt")
+        snapshot = _Snapshot(10, len(body), 20)
+        invalid = (
+            ({"before": f"11 {len(body)} 20".encode()}, _FileChanged),
+            ({"after": f"11 {len(body)} 20".encode()}, _FileChanged),
+            ({"after": f"10 {len(body) - 1} 20".encode()}, _FileChanged),
+            ({"after": f"10 {len(body)} 21".encode()}, _FileChanged),
+            ({"hash_before": b"0" * 64 + b"  -"}, _FileChanged),
+            ({"hash_after": b"0" * 64 + b"  -"}, _FileChanged),
+            ({"marker_before": base64.b64encode(b'{"version":1,"mode":"server"}')}, _ModeChanged),
+            ({"marker_after": base64.b64encode(b'{"version":1,"mode":"server"}')}, _ModeChanged),
+            ({"marker_after": base64.b64encode(b'{"version":true,"mode":"local"}')}, _ModeChanged),
+            ({"before": b"bad"}, RuntimeError),
+            ({"marker_after": b"!"}, RuntimeError),
+            ({"marker_after": base64.b64encode(b"x" * 1025)}, RuntimeError),
+        )
+        for changes, error in invalid:
+            with self.subTest(changes=list(changes)):
+                source = self.source(self.frame(body, **changes))
+                with self.assertRaises(error):
+                    await source._bulk_snapshot(selected, snapshot, 0, len(body))
+        source = self.source(self.frame(body))
+        with self.assertRaises(_FileChanged):
+            await source._bulk_snapshot(selected, snapshot, 6, len(body) - 6, b"wrong!")
+
+    async def test_strict_transport_and_decompression_bounds(self) -> None:
+        from local_live_source import _Selection, _Snapshot
+
+        selected = _Selection("local", "/fixed/local-live.jsonl", "/fixed/prompt")
+        snapshot = _Snapshot(10, 4, 20)
+        malformed = (b"!", base64.b64encode(b"not gzip"), self.frame(b"short")[:-4],
+                     base64.b64encode(gzip.compress(b"x" * 5000)),
+                     base64.b64encode(gzip.compress(b"bad frame")),
+                     base64.b64encode(gzip.compress(b"valid") + gzip.compress(b"extra")))
+        for encoded in malformed:
+            with self.subTest(size=len(encoded)):
+                source = self.source(encoded)
+                with self.assertRaises(RuntimeError):
+                    await source._bulk_snapshot(selected, snapshot, 0, 4)
+
+    async def test_scanner_cache_is_fed_without_second_bulk_read(self) -> None:
+        from local_live_source import _Snapshot
+        from local_live_runs import generations
+
+        data = (event("run_begin", "A", title="A", mode="local", source="local", time="now")
+                + event("begin", "plan-A", run_id="A", prompt="x" * 75000)
+                + event("end", "plan-A", finish="stop")
+                + event("run_begin", "B", title="B", mode="local", source="local", time="now")
+                + event("begin", "code-B", run_id="B", kind="assembled source")
+                + event("delta", "code-B", text="accepted code") + event("end", "code-B", finish="stop")
+                + event("run_end", "B", outcome="accepted", time="later"))
+        source = self.source(self.frame(data))
+        selection = FakeSource()
+        selection.mode("local")
+        selected = await selection._selection()
+        calls = 0
+
+        async def choose() -> Any:
+            return selected
+
+        async def stat(path: str) -> Any:
+            return _Snapshot(10, len(data), 20)
+
+        async def sleep(delay: float) -> None:
+            raise asyncio.CancelledError
+
+        store = RecordingStore()
+        with (
+            patch.object(source, "_selection", choose), patch.object(source, "_stat", stat),
+            patch("local_live_source.asyncio.sleep", sleep),
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await source.run(store)
+        calls = len(self.commands)
+        self.assertEqual(calls, 1)
+        self.assertEqual([run.run_id for run in store.runs], ["A", "B"])
+        self.assertEqual(generations(store)[-1].code, "accepted code")
+        self.assertEqual(b"".join(store.feeds), data)
+        self.assertIsNone(source._scan_cache)
+
+    async def test_full_snapshot_peak_memory_is_bounded(self) -> None:
+        from local_live_source import _Selection, _Snapshot
+
+        size = _MAX_JSON_SCAN
+        encoded = self.frame(b"x" * size)
+        source = self.source(encoded)
+        tracemalloc.start()
+        try:
+            data = await source._bulk_snapshot(_Selection("local", "/fixed/log", "/fixed/prompt"),
+                                               _Snapshot(10, size, 20), 0, size)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(len(data), size)
+        self.assertLess(peak, 9 * 1024 * 1024)
+
+    async def test_snapshot_shell_executes_on_host(self) -> None:
+        from local_live_source import _Selection, _Snapshot
+
+        data = b"binary\x00\xff\n" * 10000
+        source = PhoneSource("fixture", phone="fixture")
+        scripts: list[str] = []
+
+        async def command(*args: str, output_limit: int = 65536) -> bytes:
+            scripts.append(args[-1])
+            return self.frame(data)
+
+        selected = _Selection("local", "/fixture/log", "/fixture/prompt")
+        with patch.object(source, "command", command):
+            await source._bulk_snapshot(selected, _Snapshot(10, len(data), 20), 0, len(data))
+        script = scripts[0]
+        start = script.index("m1=$(vera_marker)")
+        shell = ("vera_meta() { printf '10 " + str(len(data)) + " 20\\n'; }; "
+                 + "vera_marker() { printf 'eyJ2ZXJzaW9uIjoxLCJtb2RlIjoibG9jYWwifQ=='; }; "
+                 + "vera_range() { python3 -c \"import os; os.write(1, b'binary\\\\x00\\\\xff\\\\n' * 10000)\"; }; "
+                 + "( set -e; set -o pipefail; " + script[start:])
+        transport = PhoneSource("bash")
+        encoded = await transport.command("-c", shell, output_limit=_MAX_OUTPUT)
+        self.assertEqual(len(encoded) > 0, True)
+        replay = self.source(encoded)
+        self.assertEqual(await replay._bulk_snapshot(selected, _Snapshot(10, len(data), 20), 0, len(data)), data)
+
+
 class CommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_raw_bytes_and_suppressed_stderr(self) -> None:
         source = PhoneSource(sys.executable)
@@ -1356,6 +1793,17 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
             len(await source.command("-c", "import os; os.write(1, b'x' * 65536)")),
             65536,
         )
+
+    async def test_batched_scan_command_limits(self) -> None:
+        source = PhoneSource(sys.executable)
+        size = 512 * 1024
+        raw = await source.command("-c", f"import os; os.write(1, b'x' * {size})", output_limit=size)
+        self.assertEqual(len(raw), size)
+        with self.assertRaisesRegex(RuntimeError, "524288 byte limit"):
+            await source.command("-c", f"import os; os.write(1, b'x' * {size + 1})", output_limit=size)
+        for limit in (0, -1, True, _MAX_OUTPUT + 1):
+            with self.assertRaises(ValueError):
+                await source.command("-c", "pass", output_limit=limit)
 
     async def test_missing_executable_is_sanitized(self) -> None:
         source = PhoneSource("/nonexistent/private-secret/hdc")

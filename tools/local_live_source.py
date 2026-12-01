@@ -1,16 +1,27 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
+import hashlib
+import io
 import json
 import math
 import os
 import re
 import shlex
 import signal
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from local_live import MAX_JSON_LINE_BYTES, MAX_MARKER_CHARS, LiveStore
+from local_live import (
+    MAX_JSON_LINE_BYTES,
+    MAX_MARKER_CHARS,
+    LiveStore,
+    valid_request_context,
+    valid_run_event,
+)
 
 
 PHONE_DIR = "/data/app/el2/100/base/com.vera.probe.dyn/haps/entry/files/vera"
@@ -26,6 +37,8 @@ _MAX_MARKER = 1024
 _MAX_JSON_LINE = MAX_JSON_LINE_BYTES
 _MAX_JSON_SCAN = 4 * 1024 * 1024
 _MAX_CHUNK = 65536
+_FRAME_OVERHEAD = 4096
+_MAX_OUTPUT = ((_MAX_JSON_SCAN + _FRAME_OVERHEAD + 8192 + 2) // 3) * 4 + 131072
 _COMMAND_TIMEOUT = 8.0
 _CLEANUP_TIMEOUT = 1.0
 _ANCHOR_SIZE = 64
@@ -140,7 +153,16 @@ async def _reap(launch: asyncio.Task[asyncio.subprocess.Process]) -> None:
             launch.add_done_callback(reap_late)
 
 
-def _json_boundary(line: bytes) -> tuple[str, str, bool] | None:
+@dataclass(frozen=True)
+class _Boundary:
+    action: str
+    identity: str
+    assembled: bool = False
+    run_id: str = ""
+    accepted: bool = False
+
+
+def _json_boundary(line: bytes) -> _Boundary | None:
     if len(line) > _MAX_JSON_LINE:
         return None
     try:
@@ -156,11 +178,16 @@ def _json_boundary(line: bytes) -> tuple[str, str, bool] | None:
     if "seq" in event and (type(seq) is not int or not 0 <= seq <= 10**18):
         return None
     action = event.get("event")
+    if action in ("run_begin", "run_end"):
+        if not valid_run_event(event):
+            return None
+        return _Boundary(action, identity, accepted=event.get("outcome") == "accepted")
     if action == "begin":
         if (
             (seq is not None and seq != 0)
             or event.get("source") not in ("local", "cloud", "server")
             or not all(isinstance(event.get(key), str) for key in ("kind", "model", "turn", "time", "prompt"))
+            or not valid_request_context(event)
         ):
             return None
     elif action == "delta":
@@ -168,7 +195,12 @@ def _json_boundary(line: bytes) -> tuple[str, str, bool] | None:
             return None
     elif action != "end" or not isinstance(event.get("finish"), str):
         return None
-    return action, identity, action == "begin" and event["kind"] == "assembled source"
+    return _Boundary(
+        action, identity, action == "begin" and event["kind"] == "assembled source",
+        event.get("run_id", "") if action == "begin" else "",
+        action == "end" and event.get("finish") in ("stop", "end_turn", "tool_calls")
+        and event.get("status") not in ("error", "cancelled"),
+    )
 
 
 class PhoneSource:
@@ -187,8 +219,11 @@ class PhoneSource:
         self.phone = phone
         self.all_requests = all_requests
         self.poll_interval = poll_interval
+        self._scan_cache: tuple[_Selection, _Snapshot, int, bytes] | None = None
 
-    async def command(self, *args: str) -> bytes:
+    async def command(self, *args: str, output_limit: int = _MAX_CHUNK) -> bytes:
+        if type(output_limit) is not int or not 1 <= output_limit <= _MAX_OUTPUT:
+            raise ValueError("output_limit exceeds the bounded encoded snapshot limit")
         target = ("-t", self.phone) if self.phone is not None else ()
         launch = asyncio.create_task(
             asyncio.create_subprocess_exec(
@@ -207,18 +242,19 @@ class PhoneSource:
             process = await asyncio.shield(launch)
             if process.stdout is None:
                 raise RuntimeError("hdc stdout is unavailable")
-            output = bytearray()
+            output = io.BytesIO()
             while True:
-                chunk = await process.stdout.read(_MAX_CHUNK + 1 - len(output))
+                chunk = await process.stdout.read(min(_MAX_CHUNK, output_limit + 1 - output.tell()))
                 if not chunk:
                     break
-                output.extend(chunk)
-                if len(output) > _MAX_CHUNK:
-                    raise RuntimeError("hdc output exceeded the 64 KiB limit")
+                output.write(chunk)
+                if output.tell() > output_limit:
+                    label = "64 KiB" if output_limit == _MAX_CHUNK else f"{output_limit} byte"
+                    raise RuntimeError(f"hdc output exceeded the {label} limit")
             status = await process.wait()
             if status != 0:
                 raise RuntimeError(f"hdc command failed (exit status {status})")
-            return bytes(output)
+            return output.getvalue()
 
         try:
             try:
@@ -301,7 +337,114 @@ class PhoneSource:
         if await self._selection() != selected:
             raise _ModeChanged("Generation mode changed; selecting the active log")
 
+    async def _bulk_snapshot(
+        self, selected: _Selection, snapshot: _Snapshot, offset: int, count: int, anchor: bytes = b"",
+    ) -> bytes:
+        if not 0 <= offset <= snapshot.size or not 0 <= count <= min(_MAX_JSON_SCAN, snapshot.size - offset):
+            raise ValueError("snapshot range is invalid")
+        if len(anchor) > min(_ANCHOR_SIZE, offset) or count + len(anchor) > _MAX_JSON_SCAN:
+            raise ValueError("snapshot anchor is invalid")
+        start = offset - len(anchor)
+        size = count + len(anchor)
+        range_command = f"tail -c +{start + 1} {selected.log} | head -c {size}"
+        marker_command = (
+            f"if [ -f {_MODE_PATH} ]; then head -c {_MAX_MARKER + 1} {_MODE_PATH} | base64 -w 0; "
+            f"elif [ ! -e {_MODE_PATH} ]; then printf 'missing'; else exit 1; fi"
+        )
+        script = (
+            "set -e; set -o pipefail; "
+            f"vera_meta() {{ stat -c '%i %s %Y' {selected.log}; }}; "
+            f"vera_range() {{ ( set +o pipefail; {range_command} ); }}; "
+            f"vera_marker() {{ {marker_command}; }}; "
+            "m1=$(vera_marker); s1=$(vera_meta); h1=$(vera_range | sha256sum); "
+            "printf 'VERA-SNAPSHOT-1\\n%s\\n%s\\n%s\\n' \"$s1\" \"$m1\" \"$h1\"; "
+            "vera_range; h2=$(vera_range | sha256sum); s2=$(vera_meta); m2=$(vera_marker); "
+            "printf '\\nVERA-SNAPSHOT-END\\n%s\\n%s\\n%s\\n' \"$s2\" \"$m2\" \"$h2\""
+        )
+        encoded_limit = ((size + _FRAME_OVERHEAD + 8192 + 2) // 3) * 4 + 131072
+        encoded = await self.command("shell", "( " + script + " ) | gzip -1 | base64", output_limit=encoded_limit)
+        try:
+            output = io.BytesIO()
+            view = memoryview(encoded)
+            offset = 0
+            while offset < len(encoded):
+                end = encoded.find(b"\n", offset)
+                if end < 0:
+                    end = len(encoded)
+                stop = end - 1 if end > offset and encoded[end - 1] == 13 else end
+                output.write(base64.b64decode(view[offset:stop], validate=True))
+                offset = end + 1
+            compressed = output.getvalue()
+            del output, view
+        except (ValueError, binascii.Error):
+            raise RuntimeError("Invalid snapshot transport encoding") from None
+        del encoded
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        try:
+            framed = decoder.decompress(compressed, size + _FRAME_OVERHEAD + 1)
+        except zlib.error:
+            raise RuntimeError("Invalid compressed snapshot") from None
+        if len(framed) > size + _FRAME_OVERHEAD or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+            raise RuntimeError("Invalid or oversized compressed snapshot")
+        del compressed
+        header: list[bytes] = []
+        body_start = 0
+        for _ in range(4):
+            end = framed.find(b"\n", body_start, min(len(framed), _FRAME_OVERHEAD))
+            if end < 0:
+                raise RuntimeError("Invalid snapshot frame")
+            header.append(framed[body_start:end])
+            body_start = end + 1
+        if header[0] != b"VERA-SNAPSHOT-1":
+            raise RuntimeError("Invalid snapshot frame")
+        body_end = body_start + size
+        trailer = framed[body_end:].split(b"\n")
+        if len(trailer) != 6 or trailer[:2] != [b"", b"VERA-SNAPSHOT-END"] or trailer[-1] != b"":
+            raise _FileChanged("Incomplete snapshot frame; restarting")
+        before = self._snapshot_metadata(header[1])
+        after = self._snapshot_metadata(trailer[2])
+        if before.replaced(snapshot) or after.replaced(before):
+            raise _FileChanged("Remote file rotated during snapshot; restarting")
+        for marker in (header[2], trailer[3]):
+            try:
+                decoded = base64.b64decode(marker, validate=True)
+            except (ValueError, binascii.Error):
+                raise RuntimeError("Invalid snapshot mode frame") from None
+            if len(decoded) > _MAX_MARKER:
+                raise RuntimeError("Invalid snapshot mode marker")
+            try:
+                descriptor = json.loads(decoded)
+            except (ValueError, UnicodeError, RecursionError):
+                raise _ModeChanged("Generation mode changed during snapshot") from None
+            if (
+                not isinstance(descriptor, dict) or type(descriptor.get("version")) is not int
+                or descriptor.get("version") != 1 or descriptor.get("mode") != selected.mode
+            ):
+                raise _ModeChanged("Generation mode changed during snapshot")
+        body = memoryview(framed)[body_start:body_end]
+        expected = hashlib.sha256(body).hexdigest().encode()
+        for digest in (header[3], trailer[4]):
+            if re.fullmatch(rb"[0-9a-f]{64}  -", digest) is None or digest[:64] != expected:
+                raise _FileChanged("Remote file content changed during snapshot; restarting")
+        if body[:len(anchor)] != anchor:
+            raise _FileChanged("Remote file content changed; restarting")
+        return bytes(body[len(anchor):])
+
+    @staticmethod
+    def _snapshot_metadata(raw: bytes) -> _Snapshot:
+        match = re.fullmatch(rb"([0-9]{1,20}) ([0-9]{1,20}) (-?[0-9]{1,20})", raw)
+        if match is None:
+            raise RuntimeError("Invalid snapshot metadata")
+        return _Snapshot(*(int(part) for part in match.groups()))
+
+    async def _scan_read(self, selected: _Selection, snapshot: _Snapshot, start: int, count: int) -> bytes:
+        self._scan_cache = None
+        raw = await self._bulk_snapshot(selected, snapshot, start, count)
+        self._scan_cache = (selected, snapshot, start, raw)
+        return raw
+
     async def _json_start_offset(self, snapshot: _Snapshot, selected: _Selection) -> int:
+        self._scan_cache = None
         offset = snapshot.size
         suffix = b""
         suffix_size = 0
@@ -310,62 +453,96 @@ class PhoneSource:
         earliest: int | None = None
         artifact: int | None = None
         ended: set[str] = set()
+        accepted_requests: set[str] = set()
         unresolved: set[str] = set()
-        while offset and (offset > lower or earliest is None or unresolved):
-            await self._require_selection(selected)
-            start = max(lower if offset > lower else 0, offset - _MAX_CHUNK)
-            output = bytearray()
-            while len(output) < offset - start:
-                await self._require_selection(selected)
-                output.extend(await self._checked_read(
-                    selected.log, start + len(output), offset - start - len(output),
-                    snapshot, bytes(output[-_ANCHOR_SIZE:]),
-                ))
-            raw = bytes(output)
-            lines = raw.split(b"\n")
-            position = start + len(raw)
-            for index in range(len(lines) - 1, 0, -1):
-                line = lines[index]
-                position -= len(line) + 1
-                if index == len(lines) - 1:
-                    if not suffix_complete or len(line) + suffix_size > _MAX_JSON_LINE:
-                        continue
-                    line += suffix
-                boundary = _json_boundary(line)
-                if boundary is None:
-                    continue
-                action, identity, assembled = boundary
-                if action == "end":
-                    ended.add(identity)
-                    unresolved.discard(identity)
-                elif action == "delta":
-                    if identity not in ended:
-                        unresolved.add(identity)
-                else:
-                    unresolved.discard(identity)
-                    if earliest is None or identity not in ended:
-                        earliest = position + 1
-                    if artifact is None and assembled and identity in ended:
-                        artifact = position + 1
-            if len(lines) > 1:
-                suffix_size = len(lines[0])
-                suffix = lines[0]
+        unresolved_runs: set[str] = set()
+        found_runs: set[str] = set()
+        ended_runs: dict[str, bool] = {}
+        run_artifacts: dict[str, int] = {}
+        latest_run_id: str | None = None
+        latest_run_begin_found = False
+        accepted_artifacts: dict[str, int] = {}
+
+        def remember_artifact(identity: str, position: int, explicit: bool) -> None:
+            nonlocal artifact
+            if identity not in accepted_artifacts and len(accepted_artifacts) < (2 if explicit else 1):
+                accepted_artifacts[identity] = position
+                artifact = min(accepted_artifacts.values())
+
+        def visit(boundary: _Boundary, position: int) -> None:
+            nonlocal earliest, artifact, latest_run_id, latest_run_begin_found
+            action, identity = boundary.action, boundary.identity
+            if action in ("run_begin", "run_end") and latest_run_id is None:
+                latest_run_id = identity
+            if action == "run_end":
+                ended_runs[identity] = boundary.accepted
+                if identity == latest_run_id or (boundary.accepted and identity in run_artifacts):
+                    unresolved_runs.add(identity)
+                if boundary.accepted and identity in run_artifacts:
+                    candidate = run_artifacts[identity]
+                    remember_artifact(identity, candidate, True)
+            elif action == "run_begin":
+                is_latest_begin = not latest_run_begin_found
+                latest_run_begin_found = True
+                selected_run = identity in unresolved_runs or identity not in ended_runs or identity == latest_run_id or is_latest_begin
+                unresolved_runs.discard(identity)
+                found_runs.add(identity)
+                if selected_run:
+                    earliest = min(earliest, position) if earliest is not None else position
+            elif action == "end":
+                ended.add(identity)
+                if boundary.accepted:
+                    accepted_requests.add(identity)
+                unresolved.discard(identity)
+            elif action == "delta":
+                if identity not in ended:
+                    unresolved.add(identity)
+            else:
+                unresolved.discard(identity)
+                selected_request = earliest is None or identity not in ended
+                if selected_request:
+                    earliest = position
+                if boundary.assembled and identity in accepted_requests:
+                    if boundary.run_id:
+                        run_artifacts.setdefault(boundary.run_id, position)
+                    if not boundary.run_id or ended_runs.get(boundary.run_id) is True:
+                        remember_artifact(boundary.run_id or identity, position, bool(boundary.run_id))
+                retained = earliest is not None and position >= min(earliest, artifact if artifact is not None else earliest)
+                if boundary.run_id and (retained or selected_request) and boundary.run_id not in found_runs:
+                    unresolved_runs.add(boundary.run_id)
+
+        while offset and (offset > lower or earliest is None or unresolved or unresolved_runs):
+            start = max(lower if offset > lower else 0, offset - _MAX_JSON_SCAN)
+            raw = await self._scan_read(selected, snapshot, start, offset - start)
+            end = len(raw)
+            last = True
+            while True:
+                position = raw.rfind(b"\n", 0, end)
+                if position < 0:
+                    break
+                size = end - position - 1
+                if size <= _MAX_JSON_LINE and (not last or (suffix_complete and size + suffix_size <= _MAX_JSON_LINE)):
+                    line = raw[position + 1:end]
+                    if last:
+                        line += suffix
+                    boundary = _json_boundary(line)
+                    if boundary is not None:
+                        visit(boundary, start + position + 1)
+                end = position
+                last = False
+            if not last:
+                suffix_size = end
+                suffix = raw[:end] if end <= _MAX_JSON_LINE else b""
                 suffix_complete = True
             else:
                 suffix_size += len(raw)
                 suffix = raw + suffix if suffix_size <= _MAX_JSON_LINE else b""
             offset = start
-            if earliest is not None and artifact is not None and not unresolved:
-                break
+            del raw
         if offset == 0 and suffix_complete:
             boundary = _json_boundary(suffix) if suffix_size <= _MAX_JSON_LINE else None
             if boundary is not None:
-                action, identity, assembled = boundary
-                if action == "begin":
-                    if earliest is None or identity not in ended:
-                        earliest = 0
-                    if artifact is None and assembled and identity in ended:
-                        artifact = 0
+                visit(boundary, 0)
         if earliest is not None:
             return min(earliest, artifact) if artifact is not None else earliest
         return 0
@@ -387,31 +564,31 @@ class PhoneSource:
             raise RuntimeError("Live log changed while locating the last request; retrying")
         return offset
 
-    async def _read(self, path: str, offset: int, count: int) -> bytes:
-        count = min(count, _MAX_CHUNK)
-        raw = await self.command(
-            "shell", f"tail -c +{offset + 1} {path} | head -c {count}"
-        )
+    async def _read(self, path: str, offset: int, count: int, limit: int = _MAX_CHUNK) -> bytes:
+        count = min(count, limit)
+        script = f"tail -c +{offset + 1} {path} | head -c {count}"
+        raw = await self.command("shell", script, output_limit=limit) if limit != _MAX_CHUNK else await self.command("shell", script)
         if not raw or len(raw) > count:
             raise RuntimeError("Remote file read was empty or invalid; waiting to retry")
         return raw
 
-    async def _read_exact(self, path: str, offset: int, count: int) -> bytes:
+    async def _read_exact(self, path: str, offset: int, count: int, limit: int = _MAX_CHUNK) -> bytes:
         output = bytearray()
         while len(output) < count:
-            output.extend(await self._read(path, offset + len(output), count - len(output)))
+            output.extend(await self._read(path, offset + len(output), count - len(output), limit))
         return bytes(output)
 
     async def _checked_read(
-        self, path: str, offset: int, count: int, snapshot: _Snapshot, anchor: bytes
+        self, path: str, offset: int, count: int, snapshot: _Snapshot, anchor: bytes,
+        limit: int = _MAX_CHUNK,
     ) -> bytes:
         before = await self._stat(path)
         if before is None or before.replaced(snapshot):
             raise _FileChanged("Remote file rotated while reading; restarting")
         if anchor and await self._read_exact(path, offset - len(anchor), len(anchor)) != anchor:
             raise _FileChanged("Remote file content changed; restarting")
-        raw = await self._read(path, offset, count) if count else b""
-        if raw and await self._read_exact(path, offset, len(raw)) != raw:
+        raw = await self._read(path, offset, count, limit) if count else b""
+        if raw and await self._read_exact(path, offset, len(raw), limit) != raw:
             raise _FileChanged("Remote file content changed during read; restarting")
         if anchor and await self._read_exact(path, offset - len(anchor), len(anchor)) != anchor:
             raise _FileChanged("Remote file content changed during read; restarting")
@@ -444,6 +621,7 @@ class PhoneSource:
     async def run(
         self, store: LiveStore, on_data: Callable[[bytes], None] | None = None
     ) -> None:
+        store.set_history_complete(False)
         bookmarks: dict[_Selection, _Bookmark] = {}
         selected: _Selection | None = None
         bookmark = _Bookmark()
@@ -452,6 +630,7 @@ class PhoneSource:
             try:
                 await self._ensure_phone()
                 active = await self._selection()
+                store.set_active_mode("" if active.mode == "legacy" else active.mode)
                 if active != selected:
                     if selected is not None:
                         store.restart()
@@ -476,14 +655,16 @@ class PhoneSource:
                     if bookmark.offset is None:
                         store.set_connection(f"Connected; locating latest request; {selected.status}")
                         if self.all_requests:
+                            self._scan_cache = None
                             candidate = 0
                         elif selected.mode == "legacy":
                             candidate = await self._start_offset(snapshot.size)
                         else:
                             candidate = await self._json_start_offset(snapshot, selected)
-                        located = await self._stat(selected.log)
-                        if located is None or located.replaced(snapshot):
-                            raise RuntimeError("Live log changed while locating the last request; retrying")
+                        if selected.mode == "legacy":
+                            located = await self._stat(selected.log)
+                            if located is None or located.replaced(snapshot):
+                                raise RuntimeError("Live log changed while locating the last request; retrying")
                         bookmark.offset = candidate
                     bookmark.previous = snapshot
                     store.set_connection(f"Connected; following live requests; {selected.status}")
@@ -492,12 +673,28 @@ class PhoneSource:
                             selected.log, bookmark.offset, 0, snapshot, bookmark.anchor,
                         )
                     while bookmark.offset < snapshot.size:
-                        await self._require_selection(selected)
-                        raw = await self._checked_read(
-                            selected.log, bookmark.offset, snapshot.size - bookmark.offset,
-                            snapshot, bookmark.anchor,
-                        )
-                        await self._require_selection(selected)
+                        cache = self._scan_cache
+                        if (
+                            selected.mode != "legacy" and cache is not None
+                            and cache[0] == selected and cache[1] == snapshot
+                            and cache[2] <= bookmark.offset < cache[2] + len(cache[3])
+                        ):
+                            raw = cache[3][bookmark.offset - cache[2]:]
+                            self._scan_cache = None
+                        elif selected.mode != "legacy":
+                            self._scan_cache = None
+                            raw = await self._bulk_snapshot(
+                                selected, snapshot, bookmark.offset,
+                                min(snapshot.size - bookmark.offset, _MAX_JSON_SCAN - len(bookmark.anchor)),
+                                bookmark.anchor,
+                            )
+                        else:
+                            await self._require_selection(selected)
+                            raw = await self._checked_read(
+                                selected.log, bookmark.offset, snapshot.size - bookmark.offset,
+                                snapshot, bookmark.anchor,
+                            )
+                            await self._require_selection(selected)
                         if selected.mode == "legacy":
                             payload = raw
                         else:
@@ -510,13 +707,16 @@ class PhoneSource:
                             on_data(payload)
                             last_output = payload[-1:]
             except _ModeChanged:
+                self._scan_cache = None
                 continue
             except _FileChanged as error:
+                self._scan_cache = None
                 store.restart()
                 bookmark.reset()
                 context = f"; {selected.status}" if selected is not None else ""
                 store.set_connection(f"Connected; {error}{context}")
             except RuntimeError as error:
+                self._scan_cache = None
                 context = f"; {selected.status}" if selected is not None else ""
                 store.set_connection(f"Disconnected; {error}{context}")
             await asyncio.sleep(self.poll_interval)

@@ -436,6 +436,39 @@ class LiveModelTests(unittest.TestCase):
         self.assertIsNone(store.current)
         self.assertEqual(store.revision, 0)
 
+    def test_mode_and_history_metadata_setters_track_only_changes(self) -> None:
+        store = LiveStore()
+        self.assertEqual(store.active_mode, "")
+        self.assertTrue(store.history_complete)
+        revision = store.revision
+        store.set_active_mode("")
+        store.set_history_complete(True)
+        self.assertEqual(store.revision, revision)
+        for mode in ("local", "deepseek", "server", ""):
+            revision = store.revision
+            store.set_active_mode(mode)
+            self.assertEqual(store.active_mode, mode)
+            self.assertEqual(store.revision, revision + 1)
+            store.set_active_mode(mode)
+            self.assertEqual(store.revision, revision + 1)
+        store.set_history_complete(False)
+        revision = store.revision
+        store.set_history_complete(False)
+        store.restart()
+        self.assertEqual(store.revision, revision)
+        self.assertFalse(store.history_complete)
+        store.set_history_complete(True)
+        self.assertEqual(store.revision, revision + 1)
+        with self.assertRaises(ValueError):
+            store.set_active_mode("unknown")
+
+    def test_history_eviction_marks_missing_prefix(self) -> None:
+        store = LiveStore(max_requests=1)
+        store.feed(LOCAL.encode())
+        self.assertTrue(store.history_complete)
+        store.feed(CLOUD.encode())
+        self.assertFalse(store.history_complete)
+
     def test_revision_tracks_reply_and_finish(self) -> None:
         store = LiveStore()
         self.assertEqual(store.revision, 0)
@@ -467,6 +500,23 @@ def delta(text: str, identity: str = "a", channel: str = "content", **values: ob
 
 
 class JsonModelTests(unittest.TestCase):
+    def test_explicit_run_context_is_optional_validated_and_not_inferred(self) -> None:
+        store = LiveStore()
+        feed_bytes(store, begin() + begin("b", run_id="run-1", mode="deepseek"))
+        legacy, explicit = store.requests
+        self.assertEqual((legacy.run_id, legacy.mode), ("", ""))
+        self.assertEqual((explicit.run_id, explicit.mode), ("run-1", "deepseek"))
+        self.assertEqual(store.runs, [])
+        revision = store.revision
+        invalid_contexts: tuple[object, ...] = (None, True, 3, [], {}, "", "bad\nID", "x" * 257)
+        for value in invalid_contexts:
+            store.feed(begin("bad", run_id=value).encode())
+        invalid_modes: tuple[object, ...] = (None, True, 3, [], {}, "unknown")
+        for value in invalid_modes:
+            store.feed(begin("bad", mode=value).encode())
+        self.assertEqual(store.revision, revision)
+        self.assertEqual(len(store.requests), 2)
+
     def test_interleaved_requests_and_channels(self) -> None:
         store = LiveStore()
         feed_bytes(store, begin(budget=100) + delta("let a = ") + begin("b", "cloud") + begin("c", "server"))

@@ -4,13 +4,15 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import difflib
 import os
+import re
 import sys
-import time
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from local_live import LiveStore, Request, sanitize
+from local_live_runs import Generation, generations
 from local_live_source import PhoneSource
 
 if TYPE_CHECKING:
@@ -87,18 +89,42 @@ def main() -> None:
     app_type(args).run()
 
 
+def step_title(request: Request) -> str:
+    return {
+        "plan": "Plan", "UI needs": "Plan needs", "catalogue holes": "Fill blocks",
+        "section": "Write section", "program rewrite": "Write program", "program edit": "Edit program",
+        "assembled source": "Record source", "widget": "Write widget", "chat": "Chat",
+    }.get(request.kind, request.kind.capitalize() or "Request")
+
+
+def changes(generation: Generation | None) -> str:
+    if generation is None or not generation.code:
+        return "No accepted result for this generation yet; no diff to show.\nPress 3 for Activity and the current stage."
+    if generation.previous_code is None and not generation.baseline_known:
+        return "Previous accepted result not loaded; diff unavailable. Use --all to load earlier history."
+    previous = generation.previous_code or ""
+    diff = "\n".join(difflib.unified_diff(
+        previous.splitlines(), generation.code.splitlines(),
+        fromfile="previous accepted.vera" if previous else "/dev/null (new file)",
+        tofile="accepted.vera", lineterm="",
+    ))
+    return diff or "No changes from the previous accepted result."
+
+
 def make_app():
     from local_live_syntax import cached_reply_text, reply_text
+    from rich.cells import cell_len
     from rich.text import Text
     from textual import events
     from textual.app import App, ComposeResult
     from textual.binding import Binding
-    from textual.containers import Horizontal, Vertical, VerticalScroll
     from textual.color import Color
+    from textual.containers import Horizontal, Vertical, VerticalScroll
     from textual.content import Content
-    from textual.theme import Theme
+    from textual.screen import ModalScreen
     from textual.scrollbar import ScrollTo, ScrollUp
-    from textual.widgets import Footer, Input, OptionList, Static, Tab, Tabs
+    from textual.theme import Theme
+    from textual.widgets import Button, Footer, Input, OptionList, Static, Tab, Tabs
     from textual.widgets.option_list import Option
     from vera_syntax import syntax_background, syntax_color, ui_color
 
@@ -112,74 +138,143 @@ def make_app():
         background = Color.parse(syntax_background(dark=dark))
         return (background + Color.parse(ui_color(role, dark=dark))).hex6
 
+    class SaveSource(ModalScreen):
+        BINDINGS = [Binding("escape", "cancel", "Cancel")]
+        DEFAULT_CSS = """
+        SaveSource { align: center middle; background: $background 80%; }
+        #save-dialog { width: 64; max-width: 100%; height: auto; padding: 1 2; border: round $accent; background: $surface; }
+        #save-dialog Static { height: auto; }
+        #save-error { color: $error; }
+        #save-actions { height: 3; }
+        #save-actions Button { min-width: 10; }
+        """
+
+        def __init__(self, source: str) -> None:
+            super().__init__()
+            self.source = source
+
+        def compose(self) -> ComposeResult:
+            with Vertical(id="save-dialog"):
+                yield Static("Save accepted source · existing files will not be overwritten", markup=False)
+                yield Input(value="vera-source.vera", id="save-path")
+                yield Static("", id="save-error", markup=False)
+                with Horizontal(id="save-actions"):
+                    yield Button("Save", id="save-confirm", variant="primary")
+                    yield Button("Cancel", id="save-cancel")
+
+        def on_mount(self) -> None:
+            self.query_one(Input).focus()
+
+        def action_cancel(self) -> None:
+            self.dismiss()
+
+        def on_input_submitted(self, event: Input.Submitted) -> None:
+            self.save()
+
+        def on_button_pressed(self, event: Button.Pressed) -> None:
+            if event.button.id == "save-confirm":
+                self.save()
+            else:
+                self.dismiss()
+
+        def save(self) -> None:
+            value = self.query_one(Input).value.strip()
+            try:
+                if not value:
+                    raise ValueError("Enter a file path.")
+                path = Path(value).expanduser()
+                with path.open("x", encoding="utf-8", newline="") as stream:
+                    stream.write(self.source)
+            except (OSError, ValueError) as error:
+                self.query_one("#save-error", Static).update(f"Not saved: {sanitize(str(error))}")
+                return
+            self.app.notify(f"Saved source to {sanitize(str(path))}")
+            self.dismiss()
+
     class ContentScroll(VerticalScroll):
         def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
             cast(LiveApp, self.app).hold_output()
 
+        def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
+            cast(LiveApp, self.app).hold_output()
+
         def on_key(self, event: events.Key) -> None:
-            if event.key in ("up", "pageup", "home", "ctrl+home"):
+            if event.key in ("up", "down", "left", "right", "pageup", "pagedown", "home", "ctrl+home"):
                 cast(LiveApp, self.app).hold_output()
 
         def on_scroll_to(self, message: ScrollTo) -> None:
-            if message.y is not None and message.y < self.max_scroll_y:
-                cast(LiveApp, self.app).hold_output()
+            cast(LiveApp, self.app).hold_output()
 
         def on_scroll_up(self, message: ScrollUp) -> None:
             cast(LiveApp, self.app).hold_output()
-
-    class LineNumbers(Static):
-        ALLOW_SELECT = False
 
     class LiveApp(App):
         TITLE = "VERA LIVE"
         ENABLE_COMMAND_PALETTE = False
         CSS = """
         Screen { background: $background; color: $foreground; }
-        #masthead { height: auto; min-height: 1; padding: 0 1; background: $surface; }
-        #connection { height: auto; max-height: 3; padding: 0 1; color: $foreground-muted; }
+        #masthead { height: 1; padding: 0 1; background: $surface; }
+        #connection { height: auto; min-height: 1; max-height: 2; padding: 0 1; background: $surface; color: $warning; }
         #workspace { height: 1fr; }
-        #history { width: 29; border: round $border; margin: 0 0 0 1; }
-        #history-title { height: auto; padding: 0 1; color: $accent; }
-        #requests { height: 1fr; border: none; background: $background; padding: 0; }
+        #history { width: 30; border: round $border; }
+        #history-title { height: 1; padding: 0 1; color: $accent; }
+        #generations { height: 1fr; border: none; background: $background; padding: 0; }
         OptionList > .option-list--option-highlighted { background: $selection; color: $foreground; }
         OptionList > .option-list--option { padding: 0 1; }
         #detail { width: 1fr; min-width: 0; padding: 0 1; }
-        #request-title { height: auto; max-height: 4; padding: 0 1; }
-        #tabs { height: 3; }
-        #notice { height: auto; max-height: 4; padding: 0 1; color: $warning; }
-        #search { display: none; height: 3; }
-        #search.visible { display: block; }
-        #content-scroll { height: 1fr; border: round $border; padding: 0 1; overflow-x: hidden; }
+        #generation-title { height: auto; max-height: 2; }
+        #tabs, #activity-tabs { height: 3; }
+        #notice { height: auto; max-height: 2; color: $warning; }
+        #toolbar { height: 3; }
+        #toolbar Button { min-width: 8; width: auto; padding: 0 1; }
+        #activity-controls { height: auto; max-height: 50%; display: none; }
+        #activity-controls.visible { display: block; }
+        #timeline { height: auto; max-height: 7; min-height: 2; border: round $border; padding: 0; }
+        #request-metrics { height: auto; max-height: 4; color: $foreground-muted; }
+        #search-row { height: 3; display: none; }
+        #search-row.visible { display: block; }
+        #search { width: 1fr; }
+        #search-count { width: 12; height: 1; margin: 1 0; }
+        #content-scroll { height: 1fr; min-height: 1; border: round $border; padding: 0 1; overflow-x: auto; }
         #content-scroll:focus { border: round $accent; }
-        #source-row { height: auto; width: 1fr; min-width: 0; }
-        #line-numbers { height: auto; width: 3; padding: 0 1 0 0; color: $foreground-muted; text-align: right; text-wrap: nowrap; text-overflow: clip; }
-        #body { height: auto; width: 1fr; min-width: 0; text-wrap: wrap; text-overflow: fold; }
-        #metrics { height: auto; max-height: 5; padding: 0 1; color: $foreground-muted; }
+        #body { height: auto; width: 1fr; text-wrap: wrap; text-overflow: fold; }
+        #body.unwrapped { text-wrap: nowrap; text-overflow: clip; }
         Footer { background: $surface; }
         Screen.narrow #history { display: none; }
-        Screen.narrow.history-open #history { display: block; width: 100%; margin: 0; }
+        Screen.narrow.history-open #history { display: block; width: 100%; }
         Screen.narrow.history-open #detail { display: none; }
-        Screen.tiny #connection, Screen.tiny #metrics { display: none; }
+        Screen.tiny #toolbar { display: none; }
+        Screen.tiny #request-metrics { display: none; }
+        Screen.tiny #masthead, Screen.tiny #generation-title { display: none; }
+        Screen.tiny #notice { max-height: 1; }
+        Screen.tiny #connection { max-height: 1; }
+        Screen.tiny #activity-controls { max-height: 4; height: 4; }
+        Screen.tiny #tabs, Screen.tiny #activity-tabs { height: 2; }
+        Screen.tiny #timeline { height: 2; min-height: 2; max-height: 2; border: none; }
+        Screen.tiny.searching #activity-controls, Screen.tiny.searching #notice { display: none; }
         """
         BINDINGS = [
+            Binding("g", "history", "Generations"),
+            Binding("f", "follow", "Latest"),
+            Binding("/", "search", "Find"),
+            Binding("c", "copy", "Copy"),
+            Binding("e", "save", "Save"),
+            Binding("w", "wrap", "Wrap"),
+            Binding("t", "theme", "Theme"),
+            Binding("?", "help", "Help"),
             Binding("q", "quit", "Quit"),
             Binding("ctrl+c", "quit", "Quit", show=False, priority=True),
-            Binding("f", "follow", "Follow"),
-            Binding("h", "history", "History"),
-            Binding("[", "previous", "Previous", show=False),
-            Binding("]", "next", "Next", show=False),
-            Binding("1", "view('reply')", "Reply", show=False),
-            Binding("2", "view('prompt')", "Prompt", show=False),
-            Binding("3", "view('problem')", "Errors", show=False),
-            Binding("4", "view('metrics')", "Metrics", show=False),
-            Binding("5", "view('reasoning')", "Reasoning", show=False),
-            Binding("6", "view('tools')", "Tools", show=False),
-            Binding("7", "view('code')", "Code", show=False),
-            Binding("/", "search", "Search"),
-            Binding("s", "syntax", "Syntax"),
-            Binding("t", "theme", "Theme"),
+            Binding("1", "view('code')", "Code", show=False),
+            Binding("2", "view('changes')", "Changes", show=False),
+            Binding("3", "view('activity')", "Activity", show=False),
+            Binding("4", "view('diagnostics')", "Diagnostics", show=False),
+            Binding("[", "previous", "Previous generation", show=False),
+            Binding("]", "next", "Next generation", show=False),
+            Binding("ctrl+n", "search_next", "Next match", show=False, priority=True),
+            Binding("ctrl+p", "search_previous", "Previous match", show=False, priority=True),
+            Binding("shift+enter", "search_previous", "Previous match", show=False, priority=True),
+            Binding("end", "tail", "Follow output", show=False, priority=True),
             Binding("escape", "dismiss", "Back", show=False),
-            Binding("?", "help", "Help"),
         ]
 
         def __init__(self, args: argparse.Namespace, store: LiveStore | None = None) -> None:
@@ -208,12 +303,21 @@ def make_app():
             self.dark_mode = getattr(args, "theme", "dark") != "light"
             self.theme = "github-dark" if self.dark_mode else "github-light"
             self.store = store if store is not None else LiveStore()
-            self.selected: int | None = None
+            self.items: list[Generation] = []
+            self.selected: str | None = None
+            self.selected_request: int | None = None
             self.following = True
             self.tail_output = True
+            self.reading = False
+            self._step_held = False
+            self._active_mode: str | None = None
             self.view = "code"
+            self.activity_view = "reply"
+            self.wrapped = True
             self.search_term = ""
-            self.syntax_enabled = True
+            self.search_index = -1
+            self.matches: list[tuple[int, int]] = []
+            self._raw = ""
             self._syntax_task: asyncio.Task | None = None
             self._syntax_pending: tuple | None = None
             self._syntax_context: tuple | None = None
@@ -221,39 +325,50 @@ def make_app():
             self._syntax_latest = ""
             self._syntax_cache: Text | None = None
             self._revision = -1
-            self._options: dict[int, str] = {}
+            self._options: dict[str, str] = {}
+            self._steps: dict[int, str] = {}
             self._body_key: tuple | None = None
             self._selection_changed = False
             self._source_task: asyncio.Task | None = None
-            self._line_number_key: tuple[str, int] | None = None
+            self._positions: dict[tuple, tuple[float, float]] = {}
+            self._position_key: tuple | None = None
 
         def compose(self) -> ComposeResult:
-            yield Static("", id="masthead", markup=False)
-            yield Static("Waiting for source", id="connection", markup=False)
+            yield Static("VERA LIVE", id="masthead", markup=False)
+            yield Static("Locating phone…", id="connection", markup=False)
             with Horizontal(id="workspace"):
                 with Vertical(id="history"):
-                    yield Static("REQUESTS", id="history-title", markup=False)
-                    yield OptionList(id="requests")
+                    yield Static("GENERATIONS", id="history-title", markup=False)
+                    yield OptionList(id="generations")
                 with Vertical(id="detail"):
-                    yield Static("Waiting for a model request", id="request-title", markup=False)
-                    yield Tabs(Tab("Code", id="code"), Tab("Reply", id="reply"), Tab("Prompt", id="prompt"),
-                               Tab("Errors", id="problem"), Tab("Metrics", id="metrics-tab"),
-                               Tab("Reasoning", id="reasoning"), Tab("Tools", id="tools"),
-                               active="metrics-tab" if self.view == "metrics" else self.view, id="tabs")
+                    yield Static("Ready for a generation", id="generation-title", markup=False)
+                    yield Tabs(Tab("Code 1", id="code"), Tab("Changes 2", id="changes"),
+                               Tab("Activity 3", id="activity"), Tab("Diagnostics 4", id="diagnostics"),
+                               active="code", id="tabs")
                     yield Static("", id="notice", markup=False)
-                    yield Input(placeholder="Find in this view · Enter: next · Esc: close", id="search")
+                    with Horizontal(id="toolbar"):
+                        yield Button("Latest f", id="latest")
+                        yield Button("Copy c", id="copy")
+                        yield Button("Save e", id="save")
+                        yield Button("Wrap w", id="wrap")
+                        yield Button("Theme t", id="theme")
+                    with Vertical(id="activity-controls"):
+                        yield OptionList(id="timeline")
+                        yield Tabs(Tab("Reply", id="reply"), Tab("Prompt", id="prompt"),
+                                   Tab("Reasoning", id="reasoning"), Tab("Tools", id="tools"),
+                                   Tab("Metrics", id="request-details"), id="activity-tabs")
+                        yield Static("", id="request-metrics", markup=False)
+                    with Horizontal(id="search-row"):
+                        yield Input(placeholder="Find · Enter/Ctrl+n next · Ctrl+p previous", id="search")
+                        yield Static("0/0", id="search-count", markup=False)
                     with ContentScroll(id="content-scroll", can_focus=True):
-                        with Horizontal(id="source-row"):
-                            yield LineNumbers("", id="line-numbers", markup=False)
-                            yield Static("", id="body", markup=False)
-                    yield Static("", id="metrics", markup=False)
+                        yield Static("", id="body", markup=False)
             yield Footer()
 
         def on_mount(self) -> None:
             self.on_resize()
             self.refresh_view()
-            self.screen.screen_layout_refresh_signal.subscribe(self, self.after_layout, immediate=True)
-            self.call_after_refresh(self.sync_line_numbers)
+            self.screen.screen_layout_refresh_signal.subscribe(self, self.after_layout)
             self.set_interval(0.1, self.tick)
             self.query_one("#content-scroll").focus()
             self._source_task = asyncio.create_task(self.read_source())
@@ -274,75 +389,59 @@ def make_app():
 
         async def on_unmount(self) -> None:
             self._syntax_pending = None
-            if self._syntax_task is not None:
-                self._syntax_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await self._syntax_task
-            if self._source_task is not None:
-                self._source_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await self._source_task
+            for task in (self._syntax_task, self._source_task):
+                if task is not None:
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
 
         def on_resize(self, event: events.Resize | None = None) -> None:
             size = event.size if event is not None else self.size
             self.screen.set_class(size.width < 90, "narrow")
-            self.screen.set_class(size.height < 18, "tiny")
-            if self.is_running and self.tail_output and self.view in ("code", "reply", "reasoning", "tools"):
-                self.call_after_refresh(self.anchor_output)
+            self.screen.set_class(size.height < 20, "tiny")
 
         def after_layout(self, screen: object) -> None:
-            self.sync_line_numbers()
             self.anchor_output()
-
-        def sync_line_numbers(self) -> None:
-            body = self.query_one("#body", Static)
-            gutter = self.query_one("#line-numbers", LineNumbers)
-            content = cast(Content, body.visual).without_spans
-            width = max(3, len(str(content.plain.count("\n") + 1)) + 1)
-            if gutter.styles.width is None or gutter.styles.width.value != width:
-                gutter.styles.width = width
-                return
-            if body.size.width <= 0 or not body.visible:
-                return
-            key = (content.plain, body.size.width)
-            if key == self._line_number_key:
-                return
-            self._line_number_key = key
-            rows = []
-            for number, line in enumerate(content.split(allow_blank=True), 1):
-                rows.append(str(number))
-                rows.extend("" for _ in range(len(line.wrap(body.size.width)) - 1))
-            gutter.styles.height = len(rows)
-            gutter.update("\n".join(rows))
 
         def anchor_output(self) -> None:
-            if self.tail_output and self.view in ("code", "reply", "reasoning", "tools"):
-                for pane in self.query("#content-scroll"):
-                    pane.scroll_end(animate=False, x_axis=False, immediate=True)
+            if self.view == "activity" and self.activity_view in ("reply", "reasoning", "tools") and self.tail_output:
+                self.query_one("#content-scroll").scroll_end(animate=False, x_axis=False, immediate=True)
+
+        def generation(self) -> Generation | None:
+            return next((g for g in self.items if g.identity == self.selected), None)
+
+        def latest(self) -> Generation | None:
+            mode = self.store.active_mode
+            return next((g for g in reversed(self.items) if not mode or g.mode == mode), None)
 
         def request(self) -> Request | None:
-            return next((r for r in self.store.requests if r.sequence == self.selected), None)
+            generation = self.generation()
+            return next((r for r in generation.requests if r.sequence == self.selected_request), None) if generation else None
 
-        def code_artifact(self, request: Request) -> Request | None:
-            return next((r for r in reversed(self.store.requests)
-                         if r.kind == "assembled source" and r.source == request.source
-                         and r.sequence <= request.sequence), None)
-
-        def code_content(self, request: Request | None) -> str:
-            artifact = self.code_artifact(request) if request is not None else None
-            if artifact is None:
-                return ("No assembled source recorded yet. Generate or refine a program on an updated phone "
-                        "to see the final source here.\n\nReply shows model output separately; "
-                        "JSON and patches are not the assembled program.")
-            return artifact.reply or "Receiving assembled source…"
+        def code_content(self, generation: Generation | None) -> str:
+            if generation is None:
+                mode = self.store.active_mode
+                if mode:
+                    return (f"Waiting for a generation matching active mode: {mode}.\n\n"
+                            "No matching result is loaded. Other modes remain in Generations; "
+                            "no source is selected for copy or save.\nPress 3 for Activity.")
+                return ("No generation recorded yet.\n\nGenerate or refine a program on the phone. "
+                        "The accepted source will open here, from the top.\nPress 3 for Activity; "
+                        "connection status stays visible above.")
+            if generation.code:
+                return generation.code
+            if generation.previous_code:
+                return generation.previous_code
+            stage = step_title(generation.requests[-1]) if generation.requests else "Waiting for the first step"
+            return (f"No accepted source for this generation.\n\nState: {generation.status.upper()}\nStage: {stage}\n\n"
+                    "Only a completed, accepted source is shown as Code; model replies and patches stay in Activity.\n"
+                    "Press 3 for Activity and request details.")
 
         def tick(self) -> None:
-            if not self.query("#metrics"):
-                return
-            if self.store.revision != self._revision:
+            if self.store.revision != self._revision and self.screen.query("#body"):
                 self.refresh_view()
-            self.refresh_metrics()
-            self.anchor_output()
+            if self.screen.query("#body"):
+                self.anchor_output()
 
         def color(self, role: str) -> str:
             return theme_color(role, self.dark_mode)
@@ -356,131 +455,220 @@ def make_app():
 
         def refresh_view(self) -> None:
             self._revision = self.store.revision
-            requests = self.store.requests
-            if requests and (self.following or self.request() is None):
-                sequence = requests[-1].sequence
-                if sequence != self.selected:
-                    self.selected = sequence
+            self.items = generations(self.store)
+            mode = self.store.active_mode
+            mode_changed = mode != self._active_mode
+            self._active_mode = mode
+            latest = self.latest()
+            if mode_changed or self.generation() is None or (self.following and not self.reading):
+                identity = latest.identity if latest else None
+                if identity != self.selected:
+                    self.selected = identity
+                    self.selected_request = None
+                    self._step_held = False
                     self._selection_changed = True
-            self.query_one("#connection", Static).update(self.store.connection)
+            generation = self.generation()
+            selection = f"Selected: {generation.source}/{generation.mode}" if generation else "Selected: none"
+            self.query_one("#connection", Static).update(
+                f"{selection} · Active: {mode or 'all modes'} · {self.store.connection}")
             self.query_one("#masthead", Static).update(Text.assemble(
-                ("VERA LIVE", f"bold {self.color('accent')}"), "   MODEL OBSERVATORY   ·   ",
-                ("FOLLOW" if self.following and self.tail_output else "HOLD", f"bold {self.color('warning')}"),
-                f"   ·   {len(requests)} requests   ·   SYNTAX {'ON' if self.syntax_enabled else 'OFF'} [s]",
-                f"   ·   GITHUB {'DARK' if self.dark_mode else 'LIGHT'} [t]",
+                ("VERA LIVE", f"bold {self.color('accent')}"), f"   ·   {len(self.items)} generations   ·   ",
+                "Following newest" if self.following else "History",
+                " · Reading held" if self.reading else "",
+                f"   ·   GitHub {'dark' if self.dark_mode else 'light'}",
             ))
-            options = self.query_one("#requests", OptionList)
-            keys = {r.sequence for r in requests}
+            options = self.query_one("#generations", OptionList)
+            keys = {g.identity for g in self.items}
             with options.prevent(OptionList.OptionHighlighted):
-                for sequence in list(self._options):
-                    if sequence not in keys:
-                        options.remove_option(str(sequence))
-                        del self._options[sequence]
-                for request in requests:
-                    label = f"{request.request_id} · {request.kind}\n{request.source.upper()} · {request.status.upper()} · {request.turn}"
-                    option_key = f"{self.theme}:{label}"
-                    if self._options.get(request.sequence) != option_key:
-                        text = Text(label, style=self.status_color(request.status), overflow="fold")
-                        if request.sequence in self._options:
-                            options.replace_option_prompt(str(request.sequence), text)
+                for identity in list(self._options):
+                    if identity not in keys:
+                        options.remove_option(identity)
+                        del self._options[identity]
+                for generation in self.items:
+                    label = f"{generation.title}\n{generation.status.upper()} · {generation.source}"
+                    if self._options.get(generation.identity) != f"{self.theme}:{label}":
+                        prompt = Text(label, style=self.status_color(generation.status), overflow="fold")
+                        if generation.identity in self._options:
+                            options.replace_option_prompt(generation.identity, prompt)
                         else:
-                            options.add_option(Option(text, id=str(request.sequence)))
-                        self._options[request.sequence] = option_key
-                if self.selected in keys:
-                    options.highlighted = next(i for i, r in enumerate(requests) if r.sequence == self.selected)
+                            options.add_option(Option(prompt, id=generation.identity))
+                        self._options[generation.identity] = f"{self.theme}:{label}"
+                options.highlighted = next((i for i, g in enumerate(self.items) if g.identity == self.selected), None)
             self.render_detail()
 
+        def refresh_timeline(self, generation: Generation | None) -> None:
+            requests = generation.requests if generation else []
+            if self.selected_request not in {r.sequence for r in requests} or (
+                self.following and not self.reading and not self._step_held
+            ):
+                self.selected_request = requests[-1].sequence if requests else None
+            options = self.query_one("#timeline", OptionList)
+            with options.prevent(OptionList.OptionHighlighted):
+                keys = {r.sequence for r in requests}
+                for sequence in list(self._steps):
+                    if sequence not in keys:
+                        options.remove_option(str(sequence))
+                        del self._steps[sequence]
+                for index, request in enumerate(requests, 1):
+                    metrics = "source event · not a model request" if request.kind == "assembled source" else (
+                        f"in {number(request.input_tokens)} · out {number(request.output_tokens)} · {duration(request.elapsed_ms)}")
+                    label = f"{index}. {step_title(request)} · {request.status.upper()} · {metrics}"
+                    key = f"{self.theme}:{label}"
+                    if self._steps.get(request.sequence) != key:
+                        prompt = Text(label, style=self.status_color(request.status), overflow="fold")
+                        if request.sequence in self._steps:
+                            options.replace_option_prompt(str(request.sequence), prompt)
+                        else:
+                            options.add_option(Option(prompt, id=str(request.sequence)))
+                        self._steps[request.sequence] = key
+                if self.selected_request is not None:
+                    options.highlighted = next(i for i, r in enumerate(requests) if r.sequence == self.selected_request)
+            selected = self.request()
+            options.border_title = "Steps · select a request for details"
+            self.query_one("#request-metrics", Static).update(self.metric_details(selected) if selected else "No request recorded yet.")
+
+        def metric_details(self, request: Request) -> str:
+            if request.kind == "assembled source":
+                return "Final source event · not a model request. No model tokens or latency."
+            cache_label = "Reused prefix" if request.cache_kind == "kept" else "Provider cached input"
+            rows = [
+                f"{request.source.upper()} · {request.model or 'Model not recorded'} · {request.status.upper()}",
+                f"Input {number(request.input_tokens)} · {cache_label} {number(request.cached_tokens)} · "
+                f"Output {number(request.output_tokens)} · Budget {number(request.token_limit)} · Finish {request.finish or 'pending'}",
+            ]
+            if request.source == "local":
+                rate = f"{request.tokens_per_second:.1f} tok/s" if request.tokens_per_second is not None else "— tok/s"
+                rows.append(f"Native prefill {duration(request.prefill_ms)} · decode {duration(request.decode_ms)} · "
+                            f"total {duration(request.elapsed_ms)} · {rate}")
+            else:
+                rows.append(f"Provider request time {duration(request.elapsed_ms)}")
+            rows.append("— = not reported; arrival time is not latency. Native timings exclude queue/loading.")
+            return "\n".join(rows)
+
+        def diagnostics(self, generation: Generation | None) -> str:
+            if generation is None:
+                return "No generation recorded. Connection status is shown above; press 3 for Activity."
+            rows = [f"Generation: {generation.status.upper()}"]
+            if generation.error:
+                rows.extend(("", "Run error:", generation.error))
+            for request in generation.requests:
+                if request.problem or request.status in ("error", "limit", "blocked", "interrupted", "cancelled"):
+                    rows.extend(("", f"{step_title(request)} · {request.status.upper()}",
+                                 request.problem or request.summary or f"Finish: {request.finish or 'not recorded'}"))
+            if len(rows) == 1:
+                rows.append("No run errors or repair diagnostics recorded.")
+            rows.append("\nConnection/source errors are shown in the banner, not as model failures.")
+            return "\n".join(rows)
+
         def render_detail(self) -> None:
-            request = self.request()
-            if request is None:
-                self._syntax_generation += 1
-                self._syntax_context = None
-                self._syntax_cache = None
-                self._syntax_pending = None
-                self._syntax_latest = ""
-                self.query_one("#body", Static).update(Text(
-                    self.code_content(None) if self.view == "code" else
-                    "Ready when the model is.\n\nStart generation on the phone. Requests, prompts, repairs and replies "
-                    "will appear here.\n\nCloud, local and server requests share this view.\n"
-                    "The phone's selected generation mode is followed automatically.\n"
-                    "Automatic selection needs an app that writes generation-mode.json; older apps use the legacy log.",
-                    style=self.color("muted"), overflow="fold"))
-                return
-            title = Text(overflow="fold")
-            title.append(f"{request.request_id.upper()}  ·  {request.kind}  ·  {request.turn.upper()}\n", style="bold")
-            model_label = ("final source marker" if request.kind == "assembled source" else
-                           request.model or ('on-device model' if request.source == 'local' else 'model not recorded'))
-            title.append(f"{request.source.upper()}  ·  {model_label}  ·  "
-                         f"{request.time_label}  ·  {request.status.upper()}", style=self.status_color(request.status))
-            self.query_one("#request-title", Static).update(title)
+            generation = self.generation()
+            self.refresh_timeline(generation)
+            mode = self.store.active_mode
+            title = f"Waiting for {mode} generation · no selection" if mode else "Ready for a generation"
+            if generation:
+                title = f"{generation.title} · {generation.status.upper()} · {generation.source} / {generation.mode}"
+                if generation.started_at:
+                    title += f" · {generation.started_at}"
+                if generation.code and generation.elapsed_ms is not None:
+                    title += f" · accepted in {duration(generation.elapsed_ms)} (recorded)"
+            self.query_one("#generation-title", Static).update(title)
             notices = []
-            if request.problem and self.view != "problem":
-                problem = sanitize(request.problem).strip().splitlines()
-                notices.append("REPAIR · " + (problem[0][:160] if problem else "See Errors"))
-            if not self.following or not self.tail_output:
-                newer = sum(r.sequence > request.sequence for r in self.store.requests)
-                notices.append(f"HOLD · {newer} newer requests · f resumes live following")
-            if self.view == "prompt":
-                notices.append("Recorded prompt · --prompt prints the last full prompt for the phone's selected generation mode")
-            if request.source == "cloud" and request.request_id.startswith("cloud "):
-                notices.append("Cloud snapshot · recorded after completion, not a live token stream")
-            artifact = self.code_artifact(request) if self.view == "code" else None
-            if artifact is not None:
-                if artifact.sequence < request.sequence:
-                    notices.append("last accepted source; generation in progress")
-                notices.append(f"Assembled source · {artifact.source.upper()} · {artifact.request_id}")
+            latest = self.latest()
+            if latest and self.selected != latest.identity:
+                newer = sum(g.sequence > (generation.sequence if generation else 0)
+                            and (not mode or g.mode == mode) for g in self.items)
+                notices.append(f"New result · {newer} newer generation(s) · f opens latest {mode}".rstrip())
+            if generation and not generation.code and generation.previous_code and self.view == "code":
+                notices.append(f"Previous accepted result · selected generation {generation.status.upper()} · 3 Activity")
             self.query_one("#notice", Static).update("\n".join(notices))
-            kind = "program" if self.view == "code" else request.kind
-            syntax_view = self.view == "reply" or (self.view == "code" and artifact is not None)
-            raw = {
-                "code": self.code_content(request),
-                "reply": request.reply or "Waiting for output…",
-                "prompt": request.prompt or "No prompt excerpt recorded.",
-                "problem": request.problem or "No compiler errors or repair checks recorded.",
-                "metrics": self.metric_details(request),
-                "reasoning": request.reasoning or "No reasoning recorded.",
-                "tools": request.tool_calls or "No tool activity recorded.",
-            }[self.view]
-            artifact_key = (artifact.sequence, artifact.source) if artifact is not None else None
-            key = (request.sequence, self.view, raw, self.search_term, self.syntax_enabled, kind,
-                   request.source, self.dark_mode, artifact_key)
-            if key != self._body_key:
-                self._body_key = key
-                self._syntax_pending = None
-                clean = sanitize(raw).expandtabs(4)
-                context = (request.sequence, request.source, self.view, self.syntax_enabled, kind,
-                           self.dark_mode, artifact_key)
-                if context != self._syntax_context or not clean.startswith(self._syntax_latest):
-                    self._syntax_generation += 1
-                    self._syntax_cache = None
-                self._syntax_context = context
-                self._syntax_latest = clean
-                if syntax_view and self.syntax_enabled and len(clean) <= 8192:
-                    text = reply_text(clean, kind, self.dark_mode)
-                    self._syntax_cache = text.copy()
-                else:
-                    text = cached_reply_text(self._syntax_cache, clean) if self._syntax_cache is not None else Text(
-                        clean, overflow="fold", no_wrap=False)
-                    if syntax_view and self.syntax_enabled:
-                        self._syntax_pending = (self._syntax_generation, clean, kind, self.dark_mode)
-                        if self._syntax_task is None or self._syntax_task.done():
-                            self._syntax_task = asyncio.create_task(self.render_syntax())
-                if self.view == "problem" and request.problem:
-                    text.stylize(self.color("error"))
-                if self.search_term:
-                    text.highlight_words([self.search_term], style=self.search_style, case_sensitive=False)
-                self.query_one("#body", Static).update(text)
-                pane = self.query_one("#content-scroll", ContentScroll)
-                pane.border_title = {
-                    "code": "ASSEMBLED SOURCE", "reply": "OUTPUT", "prompt": "RECORDED PROMPT", "problem": "REPAIR DIAGNOSTICS",
-                    "metrics": "MEASUREMENTS", "reasoning": "REASONING", "tools": "TOOL ACTIVITY",
-                }[self.view]
-                if self._selection_changed:
-                    pane.scroll_home(animate=False)
-                    self._selection_changed = False
-                if self.tail_output and self.view in ("code", "reply", "reasoning", "tools"):
-                    self.call_after_refresh(pane.scroll_end, animate=False, x_axis=False)
-            self.refresh_metrics()
+            self.query_one("#activity-controls").set_class(self.view == "activity", "visible")
+            source = (generation.code or generation.previous_code) if generation else None
+            for selector in ("#copy", "#save"):
+                self.query_one(selector, Button).disabled = not bool(source)
+            self.query_one("#wrap", Button).label = "Wrap on w" if self.wrapped else "Wrap off w"
+            request = self.request()
+            kind = "program"
+            syntax_view = False
+            if self.view == "code":
+                raw = self.code_content(generation)
+                syntax_view = bool(source)
+                label = "Accepted source" if generation and generation.code else "Previous accepted result" if source else "Generation lifecycle"
+            elif self.view == "changes":
+                raw, label = changes(generation), "Changes · accepted results only"
+            elif self.view == "diagnostics":
+                raw, label = self.diagnostics(generation), "Diagnostics"
+            else:
+                channel_label = "Metrics" if self.activity_view == "request-details" else self.activity_view.capitalize()
+                label = f"{step_title(request)} · {channel_label}" if request else "Activity · waiting for steps"
+                raw = {
+                    "reply": request.reply or "Waiting for output…",
+                    "prompt": request.prompt or "No prompt recorded.",
+                    "reasoning": request.reasoning or "No reasoning recorded.",
+                    "tools": request.tool_calls or "No tool activity recorded.",
+                    "request-details": self.metric_details(request) + "\n\n"
+                    + (f"Prompt characters: {number(request.prompt_chars)}\n\nRecorded summary:\n"
+                       + (request.summary or "Not finished yet.") if request.kind != "assembled source" else ""),
+                }[self.activity_view] if request else "No steps recorded yet. Generate on the phone; request details will appear here."
+                kind = request.kind if request else ""
+                syntax_view = self.activity_view == "reply" and request is not None
+            clean = sanitize(raw).expandtabs(4)
+            key = (self.selected, self.view, self.selected_request if self.view == "activity" else None,
+                   self.activity_view if self.view == "activity" else None)
+            pane = self.query_one("#content-scroll", ContentScroll)
+            if key != self._position_key:
+                if self._position_key is not None:
+                    self._positions[self._position_key] = (pane.scroll_x, pane.scroll_y)
+                position = (0.0, 0.0) if self._selection_changed else self._positions.get(key, (0.0, 0.0))
+                self._position_key = key
+                self.search_index = -1
+                self.call_after_refresh(pane.scroll_to, x=position[0], y=position[1], animate=False)
+            self._selection_changed = False
+            pane.border_title = label
+            body_key = (key, clean, kind, syntax_view, self.dark_mode, self.search_term, self.wrapped)
+            if body_key == self._body_key:
+                return
+            self._body_key = body_key
+            self._raw = clean
+            self._syntax_pending = None
+            context = (key, kind, syntax_view, self.dark_mode)
+            if context != self._syntax_context or not clean.startswith(self._syntax_latest):
+                self._syntax_generation += 1
+                self._syntax_cache = None
+            self._syntax_context = context
+            self._syntax_latest = clean
+            if syntax_view and len(clean) <= 8192:
+                text = reply_text(clean, kind, self.dark_mode)
+                self._syntax_cache = text.copy()
+            else:
+                text = cached_reply_text(self._syntax_cache, clean) if self._syntax_cache is not None else Text(clean)
+                if syntax_view:
+                    self._syntax_pending = (self._syntax_generation, clean, kind, self.dark_mode)
+                    if self._syntax_task is None or self._syntax_task.done():
+                        self._syntax_task = asyncio.create_task(self.render_syntax())
+            if self.view == "changes" and generation and generation.code:
+                offset = 0
+                for line in clean.splitlines(keepends=True):
+                    if line.startswith(("+", "-", "@@")):
+                        text.stylize(self.color("success" if line.startswith("+") else "error" if line.startswith("-") else "accent"),
+                                     offset, offset + len(line))
+                    offset += len(line)
+            self.publish_text(text)
+
+        def publish_text(self, text: Text) -> None:
+            if self.search_term:
+                self.matches = [(m.start(), m.end()) for m in re.finditer(re.escape(self.search_term), text.plain, re.IGNORECASE)]
+                text.highlight_words([self.search_term], style=self.search_style, case_sensitive=False)
+            else:
+                self.matches = []
+            self.search_index = min(self.search_index, len(self.matches) - 1)
+            self.update_search_count()
+            body = self.query_one("#body", Static)
+            body.set_class(not self.wrapped, "unwrapped")
+            body.styles.width = "1fr" if self.wrapped else max(1, max((cell_len(line) for line in text.plain.split("\n")), default=1))
+            text.no_wrap = not self.wrapped
+            text.overflow = "fold" if self.wrapped else "crop"
+            body.update(text)
+            self.call_after_refresh(self.anchor_output)
 
         async def render_syntax(self) -> None:
             while self._syntax_pending is not None:
@@ -490,112 +678,82 @@ def make_app():
                 if generation != self._syntax_generation or dark != self.dark_mode or not self._syntax_latest.startswith(clean):
                     continue
                 self._syntax_cache = snapshot
-                text = cached_reply_text(snapshot, self._syntax_latest)
-                if self.search_term:
-                    text.highlight_words([self.search_term], style=self.search_style, case_sensitive=False)
-                self.query_one("#body", Static).update(text)
-                self.call_after_refresh(self.anchor_output)
-
-        def metric_details(self, request: Request) -> str:
-            if request.kind == "assembled source":
-                return (f"Source: {request.source}\nFinal source marker · {request.status}\n\n"
-                        "Assembled program, not a model request. No model token or timing measurements.")
-            cache_label = "Reused prefix" if request.cache_kind == "kept" else "Provider cached input"
-            rows = [
-                ("Source", request.source), ("Model", request.model or "Not recorded"),
-                ("Status", request.status), ("Finish", request.finish or "In progress"),
-                ("Input tokens", number(request.input_tokens)),
-                (cache_label, number(request.cached_tokens)),
-                ("Output tokens", number(request.output_tokens)),
-                ("Output budget", number(request.token_limit)),
-                ("Prompt characters", number(request.prompt_chars)),
-            ]
-            if request.source == "local":
-                rows.extend([
-                    ("Native prefill", duration(request.prefill_ms)),
-                    ("Native decode", duration(request.decode_ms)),
-                    ("Native total", duration(request.elapsed_ms)),
-                    ("Native decode speed", f"{request.tokens_per_second:.1f} tok/s" if request.tokens_per_second is not None else "—"),
-                ])
-            else:
-                rows.append(("Provider request time", duration(request.elapsed_ms)))
-            return "\n".join(f"{name}: {value}" for name, value in rows) + (
-                "\n\n— means not reported. Log arrival time is not model latency.\n"
-                "Native timings exclude queue/model loading; local kept tokens are not provider cache hits.\n"
-                "No estimated token counts or completion percentages.\n\nRecorded summary:\n" + (request.summary or "Not finished yet.")
-            )
-
-        def refresh_metrics(self) -> None:
-            request = self.request()
-            if request is None:
-                return
-            if request.kind == "assembled source":
-                self.query_one("#metrics", Static).update(
-                    f"FINAL SOURCE MARKER · {request.source.upper()} · {request.status.upper()} · not a model request")
-                return
-            if request.finish is None:
-                elapsed = time.monotonic() - request.observed_at
-                phase = "Receiving output" if request.first_output_at is not None else "Waiting for output"
-                value = f"{phase} · observed {elapsed:.1f} s · tokens and timings reported on completion"
-            else:
-                value = (f"IN {number(request.input_tokens)} · {request.cache_kind or 'CACHE'} {number(request.cached_tokens)}"
-                         f" · OUT {number(request.output_tokens)}\n")
-                if request.source == "local":
-                    rate = f" · {request.tokens_per_second:.1f} tok/s" if request.tokens_per_second is not None else ""
-                    value += (f"PREFILL {duration(request.prefill_ms)} · DECODE {duration(request.decode_ms)}"
-                              f" · TOTAL {duration(request.elapsed_ms)}{rate}")
-                else:
-                    value += f"PROVIDER REQUEST TIME {duration(request.elapsed_ms)}"
-            self.query_one("#metrics", Static).update(value)
+                self.publish_text(cached_reply_text(snapshot, self._syntax_latest))
 
         def hold_output(self) -> None:
-            if self.tail_output or self.following:
-                self.tail_output = self.following = False
-                self.refresh_view()
+            self.tail_output = False
+            self.reading = True
 
         def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
-            if self.query_one("#requests").has_focus:
-                self.select_option(event.option_id)
+            if event.option_list.has_focus:
+                self.select_option(event.option_id, activity=event.option_list.id == "timeline")
 
         def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-            self.select_option(event.option_id)
-            self.screen.remove_class("history-open")
+            self.select_option(event.option_id, activity=event.option_list.id == "timeline")
+            if event.option_list.id == "generations":
+                self.screen.remove_class("history-open")
             self.query_one("#content-scroll").focus()
 
-        def select_option(self, identity: str | None) -> None:
-            if identity is None or self.selected == int(identity):
+        def select_option(self, identity: str | None, *, activity: bool = False) -> None:
+            if identity is None:
                 return
-            self.selected = int(identity)
-            self.following = False
-            self.tail_output = False
+            if activity:
+                self._step_held = True
+                self.tail_output = False
+                self.reading = True
+                if self.selected_request == int(identity):
+                    return
+                self.selected_request = int(identity)
+            else:
+                if self.selected == identity:
+                    return
+                self.selected = identity
+                self.selected_request = None
+                self._step_held = False
+                latest = self.latest()
+                self.following = latest is not None and identity == latest.identity
+                self.reading = not self.following
             self._selection_changed = True
             self.refresh_view()
 
         def on_tabs_tab_activated(self, event: Tabs.TabActivated) -> None:
-            view = "metrics" if event.tab.id == "metrics-tab" else event.tab.id
-            if view is not None:
-                self.view = view
-                self._selection_changed = True
-                self.render_detail()
+            if event.tab.id is None:
+                return
+            if event.tabs.id == "tabs":
+                self.view = event.tab.id
+            else:
+                self.activity_view = event.tab.id
+            self.render_detail()
 
         def action_follow(self) -> None:
-            self.following = self.tail_output = True
+            self.following = True
+            self.reading = False
+            self._step_held = False
             self.screen.remove_class("history-open")
             self.refresh_view()
-            if self.view in ("code", "reply", "reasoning", "tools"):
-                self.call_after_refresh(self.query_one("#content-scroll").scroll_end, animate=False, x_axis=False)
+            self.query_one("#content-scroll").focus()
+
+        def action_tail(self) -> None:
+            if not self.screen.query("#content-scroll"):
+                return
+            if self.view == "activity":
+                self.tail_output = True
+                self.reading = False
+                self.anchor_output()
+            else:
+                self.hold_output()
+                self.query_one("#content-scroll").scroll_end(animate=False)
 
         def action_history(self) -> None:
             if self.screen.has_class("narrow"):
                 self.screen.toggle_class("history-open")
-            self.query_one("#requests").focus()
+            self.query_one("#generations").focus()
 
         def navigate(self, delta: int) -> None:
-            if not self.store.requests:
+            if not self.items:
                 return
-            index = next((i for i, r in enumerate(self.store.requests) if r.sequence == self.selected), 0)
-            index = max(0, min(len(self.store.requests) - 1, index + delta))
-            self.select_option(str(self.store.requests[index].sequence))
+            index = next((i for i, g in enumerate(self.items) if g.identity == self.selected), 0)
+            self.select_option(self.items[max(0, min(len(self.items) - 1, index + delta))].identity)
 
         def action_previous(self) -> None:
             self.navigate(-1)
@@ -604,48 +762,99 @@ def make_app():
             self.navigate(1)
 
         def action_view(self, view: str) -> None:
-            self.query_one("#tabs", Tabs).active = "metrics-tab" if view == "metrics" else view
+            self.query_one("#tabs", Tabs).active = view
 
         def action_theme(self) -> None:
             self.dark_mode = not self.dark_mode
             self.theme = "github-dark" if self.dark_mode else "github-light"
             self.refresh_view()
 
-        def action_syntax(self) -> None:
-            self.syntax_enabled = not self.syntax_enabled
-            self.refresh_view()
-
-        def action_search(self) -> None:
-            search = self.query_one("#search", Input)
-            search.add_class("visible")
-            search.focus()
-
-        def on_input_changed(self, event: Input.Changed) -> None:
-            self.search_term = event.value
+        def action_wrap(self) -> None:
+            self.wrapped = not self.wrapped
             self.render_detail()
 
-        def on_input_submitted(self, event: Input.Submitted) -> None:
-            if not event.value or self._body_key is None:
+        def source_to_export(self) -> str:
+            generation = self.generation()
+            return (generation.code or generation.previous_code or "") if generation else ""
+
+        def action_copy(self) -> None:
+            source = self.source_to_export()
+            if not source:
+                self.notify("No accepted source to copy.", severity="warning")
                 return
-            pane = self.query_one("#content-scroll", ContentScroll)
+            self.copy_to_clipboard(source)
+            self.notify("Accepted source sent via OSC52; clipboard support depends on your terminal.")
+
+        def action_save(self) -> None:
+            source = self.source_to_export()
+            if not source:
+                self.notify("No accepted source to save.", severity="warning")
+                return
+            self.push_screen(SaveSource(source))
+
+        def on_button_pressed(self, event: Button.Pressed) -> None:
+            action = {"latest": self.action_follow, "copy": self.action_copy, "save": self.action_save,
+                      "wrap": self.action_wrap, "theme": self.action_theme}.get(event.button.id or "")
+            if action:
+                action()
+
+        def action_search(self) -> None:
+            self.screen.add_class("searching")
+            self.query_one("#search-row").add_class("visible")
+            self.query_one("#search", Input).focus()
+
+        def update_search_count(self) -> None:
+            self.query_one("#search-count", Static).update(f"{self.search_index + 1}/{len(self.matches)}")
+
+        def on_input_changed(self, event: Input.Changed) -> None:
+            if event.input.id == "search":
+                self.search_term = event.value
+                self.search_index = -1
+                self.render_detail()
+
+        def on_input_submitted(self, event: Input.Submitted) -> None:
+            if event.input.id == "search":
+                self.action_search_next()
+
+        def find_match(self, delta: int) -> None:
+            if not self.matches or not self.screen.query("#body"):
+                return
+            self.hold_output()
+            self.search_index = (self.search_index + delta) % len(self.matches)
+            self.update_search_count()
+            start, _ = self.matches[self.search_index]
             body = self.query_one("#body", Static)
-            wrapped = cast(Content, body.visual).without_spans.wrap(max(1, body.size.width))
-            matches = [i for i, line in enumerate(wrapped) if event.value.casefold() in line.plain.casefold()]
-            if matches:
-                self.hold_output()
-                target = next((i for i in matches if i > pane.scroll_y + 1), matches[0])
-                pane.scroll_to(y=target, animate=False)
+            pane = self.query_one("#content-scroll", ContentScroll)
+            before = self._raw[:start]
+            if self.wrapped:
+                content = Content.from_text(Text(before))
+                row = sum(max(1, len(line.wrap(max(1, body.size.width)))) for line in content.split(allow_blank=True)) - 1
+                column = 0
+            else:
+                row = before.count("\n")
+                column = max(0, cell_len(before.rsplit("\n", 1)[-1]) - pane.size.width // 2)
+            pane.scroll_to(x=column, y=row, animate=False)
+
+        def action_search_next(self) -> None:
+            self.find_match(1)
+
+        def action_search_previous(self) -> None:
+            self.find_match(-1 if self.search_index >= 0 else 0)
 
         def action_dismiss(self) -> None:
-            self.query_one("#search", Input).remove_class("visible")
+            self.screen.remove_class("searching")
+            self.query_one("#search-row").remove_class("visible")
             self.screen.remove_class("history-open")
             self.query_one("#content-scroll").focus()
 
         def action_help(self) -> None:
-            self.notify("Tab: switch focus · 7: Code · 1–4: Reply/Prompt/Errors/Metrics · 5: Reasoning · 6: Tools\n"
-                        "[ / ]: requests · h: history · f: follow\n"
-                        "Scroll up: hold output · /: find · s: syntax · t: GitHub light/dark · q: quit monitor, not the model\n"
-                        "Select text with the mouse; use your terminal's copy shortcut.", title="VERA LIVE", timeout=10)
+            self.notify("1 Code · 2 Changes · 3 Activity · 4 Diagnostics\n"
+                        "Activity: select a step, then Reply / Prompt / Reasoning / Tools. Tab changes focus.\n"
+                        "g Generations · [ / ] history · f Latest (does not enable output tail)\n"
+                        "Scroll holds reading, not history following. End follows Activity output; Code always opens at the top.\n"
+                        "/ Find · Enter/Ctrl+n next · Ctrl+p/Shift+Enter previous · c Copy accepted source · e Save\n"
+                        "w Wrap · t Theme · Esc Back · q quits only the monitor. Mouse selection uses terminal copy.",
+                        title="VERA LIVE", timeout=15)
 
     return LiveApp
 

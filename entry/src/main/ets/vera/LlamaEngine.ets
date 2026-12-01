@@ -16,6 +16,7 @@ import { util } from '@kit.ArkTS'
 import nativeLlama from 'libllama.so'
 import { generationMonitor, GenerationRequestLog, GenerationEnd, redactGenerationError } from './GenerationMonitor'
 import { settings } from './SettingsStore'
+import { OperationCancellation } from './OperationCancellation'
 
 export class LlamaConfig {
   modelPath: string = ''
@@ -123,12 +124,12 @@ export class LlamaEngine {
     }
   }
 
-  generate(request: GenerateRequest, onToken: TokenCallback): GenerateResult {
+  generate(request: GenerateRequest, onToken: TokenCallback, owner?: OperationCancellation): GenerateResult {
     let gr = new GenerateResult()
     let prompt = this.buildPrompt(request)
     let key = settings.getApiKey()
     let log = generationMonitor.begin('local', request.repairByEdit ? 'program edit' : 'program rewrite',
-      this.model, '1', prompt, request.maxTokens, key)
+      this.model, '1', prompt, request.maxTokens, key, undefined, owner)
     if (!this.initialized) { log.fail('Local model not initialized'); return gr }
     this.activeLog = log
     this.generating = true

@@ -1,5 +1,6 @@
 import { fileIo as fs } from '@kit.CoreFileKit'
 import { util } from '@kit.ArkTS'
+import { GenerationRunContext, OperationCancellation } from './OperationCancellation'
 
 const ROTATE_BYTES: number = 4 * 1024 * 1024
 const FLUSH_BYTES: number = 4096
@@ -331,12 +332,106 @@ export class GenerationRequestLog {
   }
 }
 
+export type GenerationRunOutcome = 'accepted' | 'failed' | 'cancelled'
+
+class GenerationRunState {
+  context: GenerationRunContext
+  path: string
+  credentials: Set<string> = new Set<string>()
+  private credentialOverflow: boolean = false
+  startedAt: number = Date.now()
+
+  constructor(context: GenerationRunContext, path: string, credential: string) {
+    this.context = context
+    this.path = path
+    this.registerCredential(credential)
+  }
+
+  registerCredential(credential: string): void {
+    if (credential.length === 0 || this.credentials.has(credential)) { return }
+    if (this.credentials.size >= 64) { this.credentialOverflow = true; return }
+    this.credentials.add(credential)
+  }
+
+  redactError(error: string): string {
+    if (this.credentialOverflow) { return 'Request failed' }
+    try {
+      this.credentials.forEach((credential: string): void => { error = redactGenerationText(error, credential) })
+      return redactGenerationError(error)
+    } catch (_e) { return 'Request failed' }
+  }
+}
+
 export class GenerationMonitor {
   private root: string = ''
   private mode: string = 'deepseek'
   private active: Map<string, number> = new Map<string, number>()
   private blocked: Set<string> = new Set<string>()
   private partial: Set<string> = new Set<string>()
+  private runs: Map<string, GenerationRunState> = new Map<string, GenerationRunState>()
+
+  startRun(title: string, mode: string, credential: string = ''): GenerationRunContext {
+    if (mode !== 'deepseek' && mode !== 'local' && mode !== 'server') { mode = this.mode }
+    let safeTitle = ''
+    try { safeTitle = bounded(redactGenerationText(title, credential), 2048) } catch (_e) {}
+    let context: GenerationRunContext = { runId: SESSION + '-' + (++sequence).toString(), title: safeTitle, mode: mode }
+    let source = mode === 'deepseek' ? 'cloud' : mode
+    let path = this.root.length > 0 ? this.root + '/' + source + '-live.jsonl' : ''
+    let state = new GenerationRunState(context, path, credential)
+    this.runs.set(context.runId, state)
+    try {
+      this.retain(path)
+      let event: Record<string, Object> = {}
+      event['event'] = 'run_begin'
+      event['id'] = context.runId
+      event['title'] = context.title
+      event['mode'] = context.mode
+      event['source'] = source
+      event['time'] = new Date().toISOString()
+      this.append(path, JSON.stringify(event) + '\n')
+    } catch (_e) {}
+    return context
+  }
+
+  endRun(context: GenerationRunContext | undefined, outcome: GenerationRunOutcome, error?: string): void {
+    if (context === undefined) { return }
+    let state = this.runs.get(context.runId)
+    if (state === undefined || state.context !== context) { return }
+    this.runs.delete(context.runId)
+    try {
+      let event: Record<string, Object> = {}
+      event['event'] = 'run_end'
+      event['id'] = context.runId
+      event['outcome'] = outcome
+      if (error !== undefined) { event['error'] = state.redactError(error) }
+      event['elapsed_ms'] = Math.max(0, Date.now() - state.startedAt)
+      event['time'] = new Date().toISOString()
+      this.append(state.path, JSON.stringify(event) + '\n')
+    } catch (_e) {
+    } finally {
+      state.credentials.clear()
+      this.release(state.path)
+    }
+  }
+
+  private retain(path: string): void {
+    if (path.length === 0) { return }
+    if ((this.active.get(path) || 0) === 0) {
+      if (this.partial.has(path)) {
+        try {
+          fs.renameSync(path, path + '.1')
+          this.partial.delete(path)
+          this.blocked.delete(path)
+        } catch (_e) {}
+      } else {
+        this.blocked.delete(path)
+        try {
+          if (fs.statSync(path).size >= ROTATE_BYTES) { fs.renameSync(path, path + '.1') }
+        } catch (_e) {}
+      }
+    }
+    this.active.set(path, (this.active.get(path) || 0) + 1)
+  }
 
   init(filesDir: string, mode: string): void {
     try {
@@ -358,10 +453,10 @@ export class GenerationMonitor {
     } catch (_e) {}
   }
 
-  publishSource(source: string, mode: string, credential: string = ''): void {
+  publishSource(source: string, mode: string, credential: string = '', cancellation?: OperationCancellation): void {
     try {
       if (source.length === 0 || (mode !== 'deepseek' && mode !== 'local' && mode !== 'server')) { return }
-      let log = this.begin(mode === 'deepseek' ? 'cloud' : mode, 'assembled source', '', '', '', undefined, credential, mode)
+      let log = this.begin(mode === 'deepseek' ? 'cloud' : mode, 'assembled source', '', '', '', undefined, credential, mode, cancellation)
       log.delta('content', source)
       let result = new GenerationEnd()
       result.finish = 'stop'
@@ -370,35 +465,28 @@ export class GenerationMonitor {
   }
 
   begin(source: string, kind: string, model: string, turn: string, prompt: string,
-      budget?: number, credential: string = '', mode: string = this.mode): GenerationRequestLog {
+      budget?: number, credential: string = '', mode: string = this.mode,
+      cancellation?: OperationCancellation): GenerationRequestLog {
+    let context = cancellation?.generationRun
+    if (context !== undefined) {
+      mode = context.mode
+      let state = this.runs.get(context.runId)
+      if (state !== undefined && state.context === context) { state.registerCredential(credential) }
+    }
     if (mode !== 'deepseek' && mode !== 'local' && mode !== 'server') { mode = this.mode }
     let stem = mode === 'deepseek' ? 'cloud' : mode
     let path = this.root.length > 0 ? this.root + '/' + stem + '-live.jsonl' : ''
     let id = SESSION + '-' + (++sequence).toString()
     let log = new GenerationRequestLog(this, path, id, credential)
     try {
-      if (path.length > 0) {
-        if ((this.active.get(path) || 0) === 0) {
-          if (this.partial.has(path)) {
-            try {
-              fs.renameSync(path, path + '.1')
-              this.partial.delete(path)
-              this.blocked.delete(path)
-            } catch (_e) {}
-          } else {
-            this.blocked.delete(path)
-            try {
-              if (fs.statSync(path).size >= ROTATE_BYTES) { fs.renameSync(path, path + '.1') }
-            } catch (_e) {}
-          }
-        }
-        this.active.set(path, (this.active.get(path) || 0) + 1)
-      }
+      this.retain(path)
       let safePrompt = redactGenerationText(prompt, credential)
       if (path.length > 0 && kind !== 'assembled source') { atomicText(this.root + '/' + stem + '-prompt.txt', safePrompt) }
       let event: Record<string, Object> = {}
       event['event'] = 'begin'
       event['id'] = id
+      event['mode'] = mode
+      if (context !== undefined) { event['run_id'] = context.runId }
       event['seq'] = 0
       event['source'] = bounded(redactGenerationText(source, credential), 1024)
       event['kind'] = bounded(redactGenerationText(kind, credential), 1024)
