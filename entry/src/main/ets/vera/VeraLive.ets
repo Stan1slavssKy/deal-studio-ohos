@@ -22,7 +22,7 @@
 import { http } from '@kit.NetworkKit'
 import { hilog } from '@kit.PerformanceAnalysisKit'
 import { settings } from './SettingsStore'
-import { localChatBody } from './LocalModel'
+import { localChatBodyWithin } from './LocalModel'
 import { webSearchHits, SearchHit, SearchHits } from './VeraWebSearch'
 
 const DOMAIN = 0x0000
@@ -146,6 +146,9 @@ function promptFor(labels: string[], asked: number[], hits: SearchHit[]): string
   return lines.join('\n')
 }
 
+/** How long the model on the phone has, behind what it is already writing: 200 tokens, slower than the cloud's 15 s. */
+const LOCAL_LIVE_MS: number = 60000
+
 /** One plain, non-streaming call with its own connection (DeepSeekEngine keeps one set of state and may be busy). null when it did not answer. */
 async function askModel(system: string, user: string): Promise<string | null> {
   if (!settings.hasApiKey()) { return null }
@@ -171,7 +174,7 @@ async function askModel(system: string, user: string): Promise<string | null> {
     payload['max_tokens'] = 200
     let resultText = ''
     if (settings.useLocalModel()) {
-      resultText = await localChatBody(payload)
+      resultText = await localChatBodyWithin(payload, LOCAL_LIVE_MS)
     } else {
       let headers: Record<string, string> = {}
       headers['Content-Type'] = 'application/json'

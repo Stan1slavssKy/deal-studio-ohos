@@ -24,6 +24,14 @@ check('nested once more, it is filled at the same depth', () => {
   const made = JSON.parse(JSON.parse(H.withCallArguments(JSON.stringify({find_intent_function: result}))).find_intent_function).results
   assert.equal(made[0].call, 'sdk.call("com.app/Send", ["contactId", "<contactId>", "chatType", "<chatType>"], "yourHandlerName", "background")')
 })
+check('a parameter called description does not hide the required ones', () => {
+  const event = JSON.stringify({results: [{kind: 'celia', description: 'Adds an event, parameters -- title: string -- t (required); description: string -- d; dtStart: int -- s (required)',
+    call: 'sdk.call("cal/Create", [], "yourHandlerName", "background")'}]})
+  const filled = 'sdk.call("cal/Create", ["title", "<title>", "dtStart", "<dtStart>"], "yourHandlerName", "background")'
+  assert.equal(JSON.parse(H.withCallArguments(event)).results[0].call, filled)
+  const nested = JSON.stringify({find_intent_function: event})
+  assert.equal(JSON.parse(JSON.parse(H.withCallArguments(nested)).find_intent_function).results[0].call, filled)
+})
 check('a program\'s own calls are left alone', () => {
   const program = 'function f(state: AppState, n: number): AppState {\n  sdk.call("com.app/Send", [], "done", "background");\n  return state;\n}\n'
   assert.equal(H.withCallArguments(program), program)

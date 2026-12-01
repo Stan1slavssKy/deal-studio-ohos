@@ -77,31 +77,13 @@ export function localMessages(messages: Record<string, Object>[], known: string[
   return out
 }
 
-/** What a request is and what it quotes as having gone wrong, for the live file (LocalModel.ets, ./local-live.sh). */
+/** Whether a request starts something, changes it or mends it, and what it quotes as having gone wrong (LocalModel.ets's adapterFor). */
 export class RequestKind {
-  /** 'plan', 'section', 'program edit', 'catalogue holes', 'chat', ... */
-  kind: string = 'other'
   /** 'first', 'refine' (a change asked of what exists) or 'repair' (a failure quoted back) */
   turn: string = 'first'
   /** The failure the request quotes: compiler diagnostics, a check that did not pass; '' when none. */
   problem: string = ''
 }
-
-const KINDS: string[][] = [
-  ['You turn a request for a small phone app into a JSON plan', 'plan'],
-  ['Now you do not write a whole program', 'section'],
-  [EDIT_SYSTEM, 'program edit'],
-  [REWRITE_SYSTEM, 'program rewrite'],
-  [WIDGET_START, 'widget'],
-  ['You write the bodies of small functions', 'catalogue holes'],
-  ['Write the display text', 'display text'],
-  ['You are the assistant in a phone chat', 'chat'],
-  ['You write short, practical text', 'Vera.Ask'],
-  ['You read figures off web search results', 'Vera.Live'],
-  ['Given a request for live figures', 'live source'],
-  ['You find a free public HTTP JSON API', 'live source'],
-  ['Extract only UI needs', 'UI needs'],
-]
 
 /** [opening, closing] of the failure each writer's repair request quotes; '' closes at the end of the request. */
 const PROBLEMS: string[][] = [
@@ -123,9 +105,6 @@ function between(text: string, open: string, close: string): string {
 /** What `system` (as cut for the model) and the last user message say the request is. */
 export function describeRequest(system: string, user: string): RequestKind {
   let out = new RequestKind()
-  for (let k of KINDS) {
-    if (system.startsWith(k[0])) { out.kind = k[1]; break }
-  }
   for (let p of PROBLEMS) {
     let found = between(user, p[0], p[1])
     if (found.length > 0) { out.problem = found; break }

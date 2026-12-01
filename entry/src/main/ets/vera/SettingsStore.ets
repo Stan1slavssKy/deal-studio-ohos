@@ -216,9 +216,12 @@ export class SettingsStore {
   }
 
   /** Whether a model can be asked: the cloud's key, or the model on the phone, which needs none. */
-  hasApiKey(): boolean { return this.useLocalModel() || this.getApiKey().length > 0 }
+  hasApiKey(): boolean { return this.useLocalModel() || this.hasCloudKey() }
 
-  /** Every model request goes to the fine-tuned model on the phone (LocalModel.ets), none to the cloud. */
+  /** Whether the cloud can be asked: a new screen's plan always is, whatever answers the rest. */
+  hasCloudKey(): boolean { return this.getApiKey().length > 0 }
+
+  /** Every model request but a new screen's plan (DeepSeekEngine's CLOUD_ONLY) goes to the model on the phone (LocalModel.ets). */
   useLocalModel(): boolean {
     if (!this.loaded) { this.load() }
     return this.localModel === '1'

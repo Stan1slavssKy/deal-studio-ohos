@@ -11,6 +11,7 @@
 
 const CALL: string = 'sdk.call('
 const DESCRIPTION: string = 'description'
+// The hint sits in a JSON string, so its quotes carry one more level of escaping than the keys around it.
 const PARAMETERS: string = 'parameters -- '
 const REQUIRED: string = '(required)'
 /** A hint is one search result's: its description is this near before it at most. */
@@ -59,7 +60,11 @@ export function withCallArguments(text: string): string {
       from = at + CALL.length
       continue
     }
-    let before = text.lastIndexOf(DESCRIPTION, at)
+    // The result's own "description" key, with the quotes of its depth: a parameter may be called description too. No
+    // escaping at all and the call is in a program, not in a result.
+    let depth = (quoteStart < i) ? (i - quoteStart - 1) / 2 : -1
+    let keyQuote = depth >= 0 && Number.isInteger(depth) ? '\\'.repeat(depth) + '"' : ''
+    let before = keyQuote.length > 0 ? text.lastIndexOf(keyQuote + DESCRIPTION + keyQuote + ':', at) : -1
     let names: string[] = before >= 0 && before >= at - REACH && before >= from - 1 ? requiredParameters(text.substring(before, at)) : []
     let list = targetEnd + quote.length + 2
     out += text.substring(from, list)

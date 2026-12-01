@@ -3,7 +3,7 @@ import { LlamaEngine } from '../vera/LlamaEngine'
 import { localJev } from '../vera/LocalJev'
 import { resetLogprobsProbe } from '../vera/JevProxy'
 import { modelSupportNote } from '../vera/VeraEmbeddings'
-import { localModelPresent, localModelStatus, downloadLocalModel, localModelSize, LOCAL_MODEL } from '../vera/LocalModel'
+import { localModelPresent, localModelStatus, downloadLocalModel, releaseLocalModel, localModelSize, LOCAL_MODEL } from '../vera/LocalModel'
 import { startUsbNet, stopUsbNet, readUsbNetStatus, usbNetIsOn } from '../vera/UsbNet'
 import { AppRouteParams } from '../vera/AppNavigation'
 import { app, TonalButton, QuietButton } from '../components/AppStyle'
@@ -102,10 +102,11 @@ export struct SettingsPage {
     return 'Embedded model · ' + (this.localSelectorNote.length > 0 ? this.localSelectorNote : localJev.statusNote())
   }
 
-  /** On: every model request is answered on the phone; the first time, the model is downloaded. */
+  /** On: every model request but a new screen's plan is answered on the phone; the first time, the model is downloaded. Off: its memory is let go. */
   private toggleLocalModel(): void {
     settings.setLocalModel(!this.localOn)
     this.reload()
+    if (!this.localOn) { releaseLocalModel() }
     if (this.localOn && !localModelPresent()) {
       let context = this.getUIContext().getHostContext()
       if (context !== undefined) {
@@ -120,7 +121,7 @@ export struct SettingsPage {
       return LOCAL_MODEL.label + ' in place of the cloud' + (present ? '' : ' · ' + localModelSize() + ' download')
     }
     if (!present) { return this.localStatus.length > 0 ? this.localStatus : 'Not downloaded yet' }
-    return this.localStatus.length > 0 ? this.localStatus : 'Every model request is answered on the phone'
+    return this.localStatus.length > 0 ? this.localStatus : 'Requests are answered on the phone; a new screen\'s plan is the cloud\'s'
   }
 
   private async toggleUsbNet(): Promise<void> {
@@ -152,8 +153,8 @@ export struct SettingsPage {
 
   /** What is missing for the chosen mode, with the command that supplies it; '' when nothing is. */
   private missing(): string {
-    if (this.mode === MODE_DEEPSEEK && !settings.hasApiKey()) {
-      return 'No ' + settings.providerLabel() + ' key. It is given when the app is started, and kept after that:\n' +
+    if (this.mode === MODE_DEEPSEEK && !settings.hasCloudKey()) {
+      return (this.localOn ? 'No cloud key: new screens are planned by the cloud model' : 'No ' + settings.providerLabel() + ' key') + '. It is given when the app is started, and kept after that:\n' +
         'hdc shell aa start -a EntryAbility -b com.vera.probe.dyn --ps deepseekKey <key>\n' +
         '(or --ps cloudKey <key> --ps apiBase <url> --ps apiModel <model> for another provider)'
     }
@@ -223,10 +224,9 @@ export struct SettingsPage {
           }
           this.section('Connection')
           Column({ space: 14 }) {
-            if (this.mode === MODE_DEEPSEEK) {
-              this.switchRow(SWITCH_LOCAL)
-              Divider().color(app.secondaryFill)
-            }
+            // In every mode: Chat, Vera.Ask and Vera.Live ask it whatever generation is set to.
+            this.switchRow(SWITCH_LOCAL)
+            Divider().color(app.secondaryFill)
             this.switchRow(SWITCH_USB)
           }
           .width('100%')

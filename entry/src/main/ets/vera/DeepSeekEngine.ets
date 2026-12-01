@@ -51,7 +51,7 @@ import { searchToolSchema, webSearch, SEARCH_TOOL_NAME, SEARCH_CHARS } from './V
 import { OperationCancellation, OperationController, isCancelled, throwIfCancelled, cancellationError } from './OperationCancellation'
 import { noteService, httpFailure, SERVICE_DEEPSEEK } from './ServiceHealth'
 import { noteTool } from './ToolLog'
-import { localChatStream, liveCloudTurn } from './LocalModel'
+import { localChatStream } from './LocalModel'
 
 // Application generation uses this budget for both reasoning and source on every attempt.
 export const DEEPSEEK_GENERATION_MAX_TOKENS: number = 32768
@@ -1149,11 +1149,6 @@ export class DeepSeekEngine {
       await this.sendLocal(body, turn, pending, onToken)
     } else {
       await this.sendHttp(key, body, turn, pending, onToken)
-      if (settings.useLocalModel()) {
-        // Shown beside the phone's own requests (./local-live.sh), so the whole run reads in one place.
-        liveCloudTurn(src === 'sketch' ? 'plan' : src, settings.getCloudModel(), messages, turn.content, turn.inputTokens,
-          turn.cacheHitTokens, turn.outputTokens, Date.now() - turn.timing.sentAt, turn.finishReason)
-      }
     }
     noteService(SERVICE_DEEPSEEK, true)
 

@@ -1050,7 +1050,11 @@ export struct GeneratePage {
   private checkDeepSeek(): void {
     this.selectedModel = settings.getModel()
     this.jevProxyOn = settings.useJevProxy()
-    if (settings.hasApiKey()) {
+    if (settings.useLocalModel() && !settings.hasCloudKey()) {
+      // Changes are the phone's, so the screen is not shut; a new one is refused in doGenerate.
+      this.status = this.noPlanKeyLine()
+      this.setupHint = this.keyHint()
+    } else if (settings.hasApiKey()) {
       // A stub build cannot load the embedding model, so discovery falls back to
       // keywords; that belongs next to the provider line, which is what stays up.
       let note = modelSupportNote()
@@ -1063,10 +1067,16 @@ export struct GeneratePage {
       this.setupHint = ''
     } else {
       this.status = 'No ' + settings.providerLabel() + ' key set'
-      this.setupHint = 'The key is given when the app is started, and kept after that:\n' +
-        'hdc shell aa start -a EntryAbility -b com.vera.probe.dyn --ps deepseekKey <key>\n' +
-        '(or --ps cloudKey <key> --ps apiBase <url> --ps apiModel <model> for another provider)'
+      this.setupHint = this.keyHint()
     }
+  }
+
+  private noPlanKeyLine(): string { return 'No cloud key: changes are made on the phone, a new screen needs the key for its plan' }
+
+  private keyHint(): string {
+    return 'The key is given when the app is started, and kept after that:\n' +
+      'hdc shell aa start -a EntryAbility -b com.vera.probe.dyn --ps deepseekKey <key>\n' +
+      '(or --ps cloudKey <key> --ps apiBase <url> --ps apiModel <model> for another provider)'
   }
 
   /**
@@ -1267,7 +1277,8 @@ export struct GeneratePage {
       this.doServerGenerate()
       return
     }
-    if (this.mode === MODE_DEEPSEEK && !settings.hasApiKey()) {
+    // The plan of a new screen is the cloud's even when the model on the phone answers the rest (CLOUD_ONLY).
+    if (this.mode === MODE_DEEPSEEK && (!settings.hasApiKey() || (this.previousSource.length === 0 && !settings.hasCloudKey()))) {
       this.checkDeepSeek()
       return
     }

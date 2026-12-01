@@ -144,7 +144,8 @@ the signatures it may need, by past requests like this one (`LocalSignatures.ets
 index as vera-tuning's `data/v2/request-index.json`); the required parameters in the call hints of the phone functions
 found (`LocalCallHints.ets`); programs to edit or repair collapsed, with `__PASSTHROUGH__` for the fields a handler keeps
 (`LocalPassthrough.ets`, filled out before they are checked or kept). vera-tuning's examples are rendered by this same code,
-for the model trained on `data/v2`; the released epoch2 was trained on the requests without it. A release may have LoRA
+for the model trained on `data/v2`: they apply only to a release with `LocalModelRelease.requestsV2` (`withRequestsV2`,
+`LocalRequest.ets`), which the released epoch2, trained on the requests without them, does not have. A release may have LoRA
 adapters (`LocalModelRelease.adapters`, `adapterFor`): `refine` answers a change, `repair` a quoted failure, the model alone the rest; none
 is listed yet. Changing the adapter drops the kept prompt. Checks:
 `local-signatures-check.js`, `local-call-hints-check.js`, `local-passthrough-check.js`,

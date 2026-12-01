@@ -13,7 +13,7 @@
 
 import { http } from '@kit.NetworkKit'
 import { settings } from './SettingsStore'
-import { localChatBody } from './LocalModel'
+import { localChatBodyWithin } from './LocalModel'
 
 /** The program's address for this function; the compiler lets the `Vera.` prefix through without the SDK index. */
 export const ASK_TARGET: string = 'Vera.Ask.text'
@@ -61,6 +61,9 @@ export function askAllowed(now: number): boolean {
   return true
 }
 
+/** How long the model on the phone has, behind what it is already writing: up to 1200 tokens, slower than the cloud's 30 s. */
+const LOCAL_ASK_MS: number = 120000
+
 async function askModel(prompt: string, maxWords: number): Promise<string | null> {
   let client = http.createHttp()
   try {
@@ -86,7 +89,7 @@ async function askModel(prompt: string, maxWords: number): Promise<string | null
     }
     let resultText = ''
     if (settings.useLocalModel()) {
-      resultText = await localChatBody(payload)
+      resultText = await localChatBodyWithin(payload, LOCAL_ASK_MS)
     } else {
       let headers: Record<string, string> = {}
       headers['Content-Type'] = 'application/json'

@@ -711,6 +711,10 @@ static napi_value LlamaChatRun(napi_env env, napi_callback_info info) {
         job->params.seed = static_cast<uint32_t>(json_int(env, params, "seed", 42));
     }
 #endif
+#ifndef LLAMA_STUB
+    // Cleared here, not by the worker: a stop that comes after this call but before the worker starts must still hold.
+    g_chat_stop.store(false);
+#endif
     napi_value name;
     napi_create_string_utf8(env, "llamaChatRun", NAPI_AUTO_LENGTH, &name);
     napi_valuetype cb_type = napi_undefined;
@@ -724,7 +728,6 @@ static napi_value LlamaChatRun(napi_env env, napi_callback_info info) {
 #ifndef LLAMA_STUB
             auto* j = static_cast<ChatRunWork*>(data);
             std::lock_guard<std::mutex> lock(g_chat_mutex);
-            g_chat_stop.store(false);
             napi_threadsafe_function tsfn = j->on_piece;
             j->result = g_chat.run(j->params, [tsfn](const std::string& piece) {
                 if (tsfn != nullptr) { napi_call_threadsafe_function(tsfn, new std::string(piece), napi_tsfn_nonblocking); }

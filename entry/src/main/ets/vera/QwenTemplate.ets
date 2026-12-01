@@ -321,6 +321,23 @@ function readCall35(body: string, tools: Object[] | null): QwenToolCall | null {
 }
 
 /** A Qwen3.5 reply split into its text and its tool calls (typed by `tools`); a block that does not read stays text. */
+/**
+ * Where the answer starts in a reply still being written: past a leading <think>...</think> block and the newlines after it,
+ * as parseQwen35Reply reads it. -1 while the reply may still be such a block, or is one not closed yet.
+ */
+export function answerStart(reply: string): number {
+  let i = 0
+  while (i < reply.length && (reply.charAt(i) === ' ' || reply.charAt(i) === '\n' || reply.charAt(i) === '\r' || reply.charAt(i) === '\t')) { i++ }
+  let lead = reply.substring(i)
+  if (lead.length === 0) { return -1 }
+  if (!lead.startsWith(THINK_OPEN)) { return THINK_OPEN.startsWith(lead) ? -1 : 0 }
+  let close = reply.indexOf(THINK_CLOSE, i)
+  if (close < 0) { return -1 }
+  let at = close + THINK_CLOSE.length
+  while (at < reply.length && reply.charAt(at) === '\n') { at++ }
+  return at < reply.length ? at : -1
+}
+
 export function parseQwen35Reply(reply: string, tools: Object[] | null): QwenReply {
   // Thinking is off, but an empty block written anyway is not part of the answer.
   let written = reply

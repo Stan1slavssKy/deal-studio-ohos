@@ -28,13 +28,12 @@ import { common } from '@kit.AbilityKit'
 import { request } from '@kit.BasicServicesKit'
 import { cryptoFramework } from '@kit.CryptoArchitectureKit'
 import { fileIo as fs } from '@kit.CoreFileKit'
-import { nativeChatInit, nativeChatRun, nativeChatStop, NativeChatReply } from './LlamaEngine'
-import { localMessages, describeRequest } from './LocalPrompt'
-import { withSignatures } from './LocalSignatures'
-import { withCallHints } from './LocalCallHints'
-import { renderQwenPrompt, parseQwenReply, renderQwen35Prompt, parseQwen35Reply, shownSoFar, QwenReply } from './QwenTemplate'
-import { LOCAL_MODEL_NAME } from './SettingsStore'
-import { OperationCancellation, isCancelled, cancellationError, throwIfCancelled } from './OperationCancellation'
+import { nativeChatFree, nativeChatInit, nativeChatRun, nativeChatStop, NativeChatReply } from './LlamaEngine'
+import { describeRequest } from './LocalPrompt'
+import { localRequest } from './LocalRequest'
+import { renderQwenPrompt, parseQwenReply, renderQwen35Prompt, parseQwen35Reply, answerStart, shownSoFar, QwenReply } from './QwenTemplate'
+import { LOCAL_MODEL_NAME, settings } from './SettingsStore'
+import { OperationCancellation, OperationController, isCancelled, cancellationError, throwIfCancelled } from './OperationCancellation'
 
 /** A file of a release beside its model: an adapter, named as llamaChatRun knows it ('refine' or 'repair'). */
 export class LocalModelAdapter {
@@ -58,6 +57,11 @@ export class LocalModelRelease {
   url: string = ''
   /** Over this very model: another model's are refused when they load. Empty when it answers every request by itself. */
   adapters: LocalModelAdapter[] = []
+  /**
+   * Trained on the requests as vera-tuning's data/v2 has them: with signatures, filled call hints (LocalRequest.ets) and
+   * collapsed programs (LocalPassthrough.ets, AgentAppHost). A release without it is asked as data v1 was: none of them.
+   */
+  requestsV2: boolean = false
 }
 
 function release(name: string, template: string, label: string, bytes: number, sha256: string): LocalModelRelease {
@@ -69,6 +73,12 @@ function release(name: string, template: string, label: string, bytes: number, s
   r.sha256 = sha256
   r.file = name + '-Q4_K_M.gguf'
   r.url = 'https://github.com/egavrin/vera-tuning/releases/download/' + name + '/' + r.file
+  return r
+}
+
+/** The release, trained on data/v2's requests. Chain it onto a release that was: withRequestsV2(release(...)). */
+export function withRequestsV2(r: LocalModelRelease): LocalModelRelease {
+  r.requestsV2 = true
   return r
 }
 
@@ -163,86 +173,6 @@ export function adapterFor(messages: Record<string, Object>[], known: LocalModel
   return ''
 }
 
-/**
- * {filesDir}/vera/local-live.txt: every request's ask and the reply as it is being written, for watching the model work:
- *   hdc file recv /data/app/el2/100/base/com.vera.probe.dyn/haps/entry/files/vera/local-live.txt
- * Started again when it passes LIVE_MAX_BYTES. local-prompt.txt beside it holds the last request's whole prompt, in the
- * chat template, as the model reads it. ./local-live.sh on the computer shows both.
- */
-const LIVE_MAX_BYTES: number = 4 * 1024 * 1024
-let livePending: string = ''
-
-function livePath(): string { return filesDirectory + '/vera/local-live.txt' }
-
-function writePrompt(prompt: string): void {
-  if (filesDirectory.length === 0) { return }
-  try {
-    let file = fs.openSync(filesDirectory + '/vera/local-prompt.txt', fs.OpenMode.WRITE_ONLY | fs.OpenMode.CREATE | fs.OpenMode.TRUNC)
-    fs.writeSync(file.fd, prompt)
-    fs.closeSync(file)
-  } catch (_e) {}
-}
-
-function liveWrite(text: string, flush: boolean): void {
-  livePending += text
-  if (filesDirectory.length === 0 || (!flush && livePending.length < 200)) { return }
-  let out = livePending
-  livePending = ''
-  try {
-    let mode = fs.OpenMode.WRITE_ONLY | fs.OpenMode.CREATE | fs.OpenMode.APPEND
-    try { if (fs.statSync(livePath()).size > LIVE_MAX_BYTES) { mode = fs.OpenMode.WRITE_ONLY | fs.OpenMode.CREATE | fs.OpenMode.TRUNC } } catch (_e) {}
-    let file = fs.openSync(livePath(), mode)
-    fs.writeSync(file.fd, out)
-    fs.closeSync(file)
-  } catch (_e) {}
-}
-
-/**
- * What a request asks, for the live file: a header with what kind of request it is, the system prompt's opening, the
- * last message, and the failure a repair quotes, each under a marker line ./local-live.sh draws a frame for:
- *   ======== request N · kind · turn · time · prompt chars · token limit
- *   --- system: / --- user: / --- problem: / --- reply:   ...   --- end: finish, tokens, times
- */
-function liveAsk(id: number, messages: Record<string, Object>[], prompt: string, maxTokens: number): string {
-  let text = (m: Record<string, Object>): string => typeof m['content'] === 'string' ? m['content'] as string : ''
-  let head = (c: string, n: number): string => c.length > n ? c.substring(0, n) + ' [... ' + (c.length - n).toString() + ' more chars]' : c
-  let system = messages.length > 0 && messages[0]['role'] === 'system' ? text(messages[0]) : ''
-  let user = ''
-  for (let m of messages) {
-    if (m['role'] === 'user') { user = text(m) }
-  }
-  let kind = describeRequest(system, user)
-  let lines: string[] = ['', '======== request ' + id.toString() + ' · ' + kind.kind + ' · ' + kind.turn + ' · ' +
-    new Date().toISOString().substring(11, 19) + ' · prompt ' + prompt.length.toString() + ' chars · up to ' +
-    maxTokens.toString() + ' tokens']
-  if (system.length > 0) { lines.push('--- system: ' + head(system, 300)) }
-  if (messages.length > 0) {
-    let last = messages[messages.length - 1]
-    if (last !== messages[0]) { lines.push('--- ' + String(last['role']) + ': ' + head(text(last), 1500)) }
-  }
-  if (kind.problem.length > 0) { lines.push('--- problem:', head(kind.problem, 3000)) }
-  lines.push('--- reply:', '')
-  return lines.join('\n')
-}
-
-let cloudTurns: number = 0
-
-/**
- * A request the cloud answered while the model on the phone answers the rest (DeepSeekEngine's CLOUD_ONLY: the plan),
- * written to the live file in the same frame, so ./local-live.sh shows the whole run.
- */
-export function liveCloudTurn(kind: string, model: string, messages: Record<string, Object>[], reply: string,
-    inputTokens: number, cachedTokens: number, outputTokens: number, ms: number, finish: string): void {
-  let ask = liveAsk(0, messages, '', 0)
-  let header = '======== cloud ' + (++cloudTurns).toString() + ' · ' + kind + ' (' + model + ', cloud) · first · ' +
-    new Date().toISOString().substring(11, 19)
-  let lines = ask.split('\n')
-  let at = lines.findIndex((l: string): boolean => l.startsWith('======== '))
-  if (at >= 0) { lines[at] = header }
-  liveWrite(lines.join('\n') + reply + '\n--- end: ' + (finish.length > 0 ? finish : 'stop') + ', ' + inputTokens.toString() +
-    ' tokens in (' + cachedTokens.toString() + ' cached), ' + outputTokens.toString() + ' out, ' + ms.toString() + ' ms\n', true)
-}
-
 /** A line for the status bar: what the on-device model is doing, '' before it was asked for anything. */
 export function localModelStatus(): string { return lastStatus }
 
@@ -306,10 +236,8 @@ export function localChat(payload: Record<string, Object>, onShown: (piece: stri
     let ok = await ensureLoaded()
     if (!ok) { throw new Error('The on-device model did not load') }
     throwIfCancelled(cancellation)
-    // The system prompt as the model was trained with it: the language cut out (LocalPrompt.ets), and in its place the
-    // signatures this request may need (LocalSignatures.ets).
-    // And the phone functions found for it with the parameters they require (LocalCallHints.ets).
-    let messages = withCallHints(withSignatures(localMessages(payload['messages'] as Record<string, Object>[])))
+    // As this release was trained to be asked (LocalRequest.ets).
+    let messages = localRequest(payload['messages'] as Record<string, Object>[], LOCAL_MODEL.requestsV2)
     let tools = Array.isArray(payload['tools']) ? payload['tools'] as Object[] : null
     let toolsCallable = tools !== null && payload['tool_choice'] !== 'none'
     let params: Record<string, Object> = {}
@@ -321,20 +249,23 @@ export function localChat(payload: Record<string, Object>, onShown: (piece: stri
     // A new seed each request: a caller that asks again (a second attempt) expects another answer, as the cloud gives.
     params['seed'] = typeof payload['seed'] === 'number' ? payload['seed'] as number : Math.floor(Math.random() * 2147483647)
     let written = ''
+    let start = -1  // where the answer begins in `written`: past a leading <think> block
     let shown = 0
     let settled = false
     let unregister = cancellation !== undefined
       ? cancellation.onCancel((): void => { if (runningId === id) { nativeChatStop() } }) : (): void => {}
     runningId = id
     lastStatus = 'On-device model writing'
-    liveWrite(liveAsk(id, messages, params['prompt'] as string, params['max_tokens'] as number), true)
-    writePrompt(params['prompt'] as string)
     let native: NativeChatReply
     try {
       native = await nativeChatRun(JSON.stringify(params), (piece: string): void => {
         if (settled) { return }
         written += piece
-        liveWrite(piece, false)
+        if (start < 0) {
+          start = LOCAL_MODEL.template === 'qwen3.5' ? answerStart(written) : 0
+          if (start < 0) { return }
+          shown = start
+        }
         let upTo = shownSoFar(written)
         if (upTo > shown) {
           onShown(written.substring(shown, upTo))
@@ -346,11 +277,6 @@ export function localChat(payload: Record<string, Object>, onShown: (piece: stri
       runningId = 0
       unregister()
     }
-    liveWrite('\n--- end: ' + native.finish + ', ' + native.inputTokens.toString() + ' tokens in (' +
-      native.cachedTokens.toString() + ' kept, prefill ' + Math.round(native.prefillMs).toString() + ' ms), ' +
-      native.outputTokens.toString() + ' out (' + Math.round(native.decodeMs).toString() + ' ms' +
-      (native.decodeMs > 0 ? ', ' + (native.outputTokens * 1000 / native.decodeMs).toFixed(1) + ' tok/s' : '') + ')' +
-      (native.error.length > 0 ? ', ' + native.error : '') + '\n', true)
     if (native.finish === 'cancelled' || isCancelled(cancellation)) { throw cancellationError() }
     if (native.finish === 'error') {
       lastStatus = 'On-device model: ' + native.error
@@ -358,15 +284,15 @@ export function localChat(payload: Record<string, Object>, onShown: (piece: stri
     }
     let out = new LocalCompletion()
     out.reply = parseReply(native.text, tools)
-    // With calls, the text is what lies outside them; without, the reply as written.
-    out.content = out.reply.toolCalls.length > 0 ? out.reply.content : native.text
+    // The text outside the calls and past a leading <think> block; without either, the reply as written.
+    out.content = out.reply.content
     if (!toolsCallable) {
       // Tools were shown but not offered this round: a call the model wrote anyway is dropped, its text kept.
       out.reply.toolCalls = []
     }
     // The text not yet shown: the tail, or nothing when what was shown is not how the text begins.
-    let before = written.substring(0, shown)
-    if (out.content.length > shown && out.content.startsWith(before)) { onShown(out.content.substring(shown)) }
+    let before = start < 0 ? '' : written.substring(start, shown)
+    if (out.content.length > before.length && out.content.startsWith(before)) { onShown(out.content.substring(before.length)) }
     out.finishReason = out.reply.toolCalls.length > 0 ? 'tool_calls' : (native.finish === 'length' ? 'length' : 'stop')
     out.inputTokens = native.inputTokens
     out.cachedTokens = native.cachedTokens
@@ -461,6 +387,41 @@ export async function localChatBody(payload: Record<string, Object>, cancellatio
   return JSON.stringify(body)
 }
 
+/**
+ * localChatBody for a caller with a person waiting on it (Vera.Ask, Vera.Live), given up after `ms`, the wait behind other
+ * requests included: one still waiting never starts, one being written stops.
+ */
+export async function localChatBodyWithin(payload: Record<string, Object>, ms: number): Promise<string> {
+  let controller = new OperationController()
+  let timer = -1
+  let late = new Promise<string>((_resolve, reject) => {
+    timer = setTimeout((): void => {
+      reject(new Error('The on-device model did not answer in ' + Math.round(ms / 1000).toString() + ' s'))
+      controller.cancel()
+    }, ms)
+  })
+  try {
+    return await Promise.race([localChatBody(payload, controller), late])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * Lets go of the model's memory (the mapping, the context, the checkpoints) once it is switched off: after the requests
+ * already queued, and not at all when it was switched on again meanwhile. The next request loads it anew.
+ */
+export function releaseLocalModel(): Promise<void> {
+  return enqueue<void>(async (): Promise<void> => {
+    if (settings.useLocalModel() || loading === null) { return }
+    try { await loading } catch (_e) {}
+    if (settings.useLocalModel()) { return }
+    nativeChatFree()
+    loading = null
+    lastStatus = ''
+  })
+}
+
 async function sha256Of(path: string): Promise<string> {
   let md = cryptoFramework.createMd('SHA256')
   let file = fs.openSync(path, fs.OpenMode.READ_ONLY)
@@ -486,6 +447,12 @@ async function sha256Of(path: string): Promise<string> {
 }
 
 let downloading: Promise<boolean> | null = null
+/** A download that brings nothing for this long is given up, so it can be asked for again. */
+export const DOWNLOAD_STALL_MS: number = 60000
+let stallMs: number = DOWNLOAD_STALL_MS
+
+/** For the host checks. */
+export function setDownloadStallMs(ms: number): void { stallMs = ms }
 
 /**
  * Fetches the model file and its adapters once, checks them and puts them in place; true when they are there afterwards. A second call while
@@ -499,14 +466,37 @@ export function downloadLocalModel(context: common.Context, onStatus: (status: s
     let part = path + '.part'
     try { fs.unlinkSync(part) } catch (_e) {}
     try {
-      let task = await request.downloadFile(context, { url: url, filePath: part })
-      task.on('progress', (received: number, total: number): void => {
-        if (total > 0) { lastStatus = 'Downloading the on-device model ' + Math.floor(received * 100 / total).toString() + '%' }
-      })
-      await new Promise<void>((resolve, reject) => {
-        task.on('complete', (): void => { resolve() })
-        task.on('fail', (err: number): void => { reject(new Error('download failed, code ' + err.toString())) })
-      })
+      // Half a gigabyte is not taken over a metered network without being asked: there it waits and is given up as stalled.
+      let task = await request.downloadFile(context, { url: url, filePath: part, enableMetered: false })
+      let timer = -1
+      try {
+        await new Promise<void>((resolve, reject) => {
+          let paused = false
+          let watch = (): void => {
+            clearTimeout(timer)
+            timer = setTimeout((): void => {
+              reject(new Error((paused ? 'the download is paused' : 'nothing came') + ' for ' + Math.round(stallMs / 1000).toString() +
+                ' s; it needs a network that is not metered (Wi-Fi). Switch the model off and on to try again'))
+            }, stallMs)
+          }
+          let last = -1
+          task.on('progress', (received: number, total: number): void => {
+            if (received !== last) { last = received; paused = false; watch() }
+            if (total > 0) { lastStatus = 'Downloading the on-device model ' + Math.floor(received * 100 / total).toString() + '%' }
+          })
+          task.on('complete', (): void => { resolve() })
+          task.on('fail', (err: number): void => { reject(new Error('download failed, code ' + err.toString())) })
+          // The system may go on by itself from a pause; only the time without a byte says it did not.
+          task.on('pause', (): void => { paused = true; lastStatus = 'The on-device model\'s download is paused' })
+          task.on('remove', (): void => { reject(new Error('the download was removed')) })
+          watch()
+        })
+      } catch (e) {
+        try { await task.delete() } catch (_e) {}
+        throw e as Error
+      } finally {
+        clearTimeout(timer)
+      }
       let size = fs.statSync(part).size
       if (size !== bytes) { throw new Error('the file is ' + size.toString() + ' bytes, not ' + bytes.toString()) }
       say('Checking the on-device model')

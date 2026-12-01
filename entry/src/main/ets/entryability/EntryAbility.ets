@@ -30,7 +30,7 @@ import { startedByApp, presentDevParameters, describeCaller } from '../component
 import { StageTrace, StateLifecycleDiag } from '../runtime/trace/StageTrace'
 import { InProcessHost } from '../runtime/InProcessHost'
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit'
-import { initLocalModel, localModelPresent, downloadLocalModel } from '../vera/LocalModel'
+import { initLocalModel, localModelPresent, downloadLocalModel, releaseLocalModel } from '../vera/LocalModel'
 
 const DOMAIN = 0x0000
 
@@ -412,6 +412,7 @@ export default class EntryAbility extends UIAbility {
     settings.init(this.context.filesDir)
     settings.setLocalModel(on)
     hilog.info(DOMAIN, 'VERA', 'On-device model ' + (on ? 'on' : 'off') + ' from launch parameter')
+    if (!on) { releaseLocalModel() }
     this.fetchLocalModel()
   }
 

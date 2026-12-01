@@ -16,7 +16,8 @@ const native = {
   inits: 0,
   llamaChatInit: async () => { native.inits++; return true },
   llamaChatStop: () => { native.stopped++; native.stopFlag = true },
-  llamaChatFree: () => {},
+  frees: 0,
+  llamaChatFree: () => { native.frees++ },
   llamaChatRun: async (paramsJson, onPiece) => {
     const params = JSON.parse(paramsJson)
     native.prompts.push(params.prompt)
@@ -43,7 +44,14 @@ const native = {
     }
   }
 }
+// The download tasks made, for the last case.
+const downloads = {push() {}}
 globalThis.__veraModules = {
+  '@kit.BasicServicesKit': {request: {downloadFile: async (_context, config) => {
+    const task = {config, on_: {}, deleted: false, on(event, cb) { task.on_[event] = cb }, delete: async () => { task.deleted = true; return true }}
+    downloads.push(task)
+    return task
+  }}},
   'libllama.so': {default: native},
   // The model file is "there" and whole.
   '@kit.CoreFileKit': {fileIo: {statSync: () => ({size: 529296768}), mkdirSync() {}, unlinkSync() {}}},
@@ -67,7 +75,8 @@ settings.root = ''
 assert.equal(settings.hasApiKey(), false)
 settings.localModel = '1'
 assert.equal(settings.useLocalModel(), true)
-assert.equal(settings.hasApiKey(), true, 'no cloud key is needed')
+assert.equal(settings.hasApiKey(), true, 'a change needs no cloud key')
+assert.equal(settings.hasCloudKey(), false, 'a new screen\'s plan does')
 assert.equal(settings.isDeepSeek(), false, 'no thinking fields for the model on the phone')
 assert.equal(settings.getModel(), 'vera-qwen3.5-0.8b-epoch2')
 assert.equal(settings.getCloudModel(), 'deepseek-flash')
@@ -184,16 +193,16 @@ const run = async () => {
     await local.localChatBody({messages: [{role: 'system', content: L + '\n\nNow you do not write a whole program.'}, {role: 'user', content: 'Request: x'}]})
     assert.ok(native.prompts.at(-1).startsWith('<|im_start|>system\nNow you do not write a whole program.<|im_end|>'), 'the model is sent the cut prompt')
   }
-  // What the live file says a request is (./local-live.sh frames it).
+  // Whether a request starts something, changes it or mends it, which is what its adapter is chosen by.
   {
     const lp = loadVera('LocalPrompt')
     const repair = lp.describeRequest('Now you do not write a whole program.', 'Request: x\n\nIt failed:\n12:3 E1001 unknown name foo\n\nMend your section by edits')
-    assert.deepEqual([repair.kind, repair.turn, repair.problem], ['section', 'repair', '12:3 E1001 unknown name foo'])
+    assert.deepEqual([repair.turn, repair.problem], ['repair', '12:3 E1001 unknown name foo'])
     const edit = lp.describeRequest(lp.EDIT_SYSTEM, 'The program:\n...\nThe change asked for now: bigger title')
-    assert.deepEqual([edit.kind, edit.turn, edit.problem], ['program edit', 'refine', ''])
+    assert.deepEqual([edit.turn, edit.problem], ['refine', ''])
     const holes = lp.describeRequest('You write the bodies of small functions for a program', 'x\nCompiler errors: [{"hole": "a"}]\n')
-    assert.deepEqual([holes.kind, holes.turn, holes.problem], ['catalogue holes', 'repair', '[{"hole": "a"}]'])
-    assert.equal(lp.describeRequest('You turn a request for a small phone app into a JSON plan', 'Tip calculator').kind, 'plan')
+    assert.deepEqual([holes.turn, holes.problem], ['repair', '[{"hole": "a"}]'])
+    assert.equal(lp.describeRequest('You turn a request for a small phone app into a JSON plan', 'Tip calculator').turn, 'first')
   }
   console.log('local-model: the language is cut out as in the training data')
 
@@ -259,6 +268,104 @@ const run = async () => {
     assert.deepEqual(r.adapters.map(x => [x.name, x.bytes, x.file]), [['refine', 10, LOCAL_MODEL.name + '-refine-lora.gguf']])
   }
   console.log('local-model: a change and a repair are sent to their adapters')
+  // A <think> block written anyway is neither shown nor part of the answer, with calls or without.
+  {
+    const shownOf = async text => {
+      let shown = ''
+      native.replies.push({text})
+      const c = await local.localChat({messages: [{role: 'user', content: 'q'}]}, p => { shown += p })
+      return [shown, c.content]
+    }
+    assert.deepEqual(await shownOf('<think>\n\n</think>\n\nhello there'), ['hello there', 'hello there'])
+    assert.deepEqual(await shownOf('\n<think>abc</think>{"a": 1}'), ['{"a": 1}', '{"a": 1}'])
+    assert.deepEqual(await shownOf('<thin ice'), ['<thin ice', '<thin ice'])
+    assert.deepEqual(await shownOf('  plain'), ['  plain', '  plain'])
+    assert.deepEqual(await shownOf('<think>never closed'), ['<think>never closed', '<think>never closed'])
+    assert.deepEqual(await shownOf('a </think> b'), ['a </think> b', 'a </think> b'])
+  }
+  console.log('local-model: a think block is not shown')
+
+  // A caller with a person waiting is told in time, while the queue is busy or its own reply is slow; what it asked is dropped.
+  {
+    native.replies.push({text: 'y'.repeat(300), slow: true})
+    const busy = local.localChat({messages: [{role: 'user', content: 'long'}]}, () => {})
+    const before = native.prompts.length
+    const started = Date.now()
+    await assert.rejects(local.localChatBodyWithin({messages: [{role: 'user', content: 'waits'}]}, 30), /did not answer/)
+    assert.ok(Date.now() - started < 150, 'given up while the one before still writes')
+    await busy
+    assert.equal(native.prompts.length, before + 1, 'the request given up never reached the model')
+    native.replies.push({text: 'z'.repeat(600), slow: true})
+    const stops = native.stopped
+    await assert.rejects(local.localChatBodyWithin({messages: [{role: 'user', content: 'slow'}]}, 30), /did not answer/)
+    assert.equal(native.stopped, stops + 1, 'a reply being written is stopped')
+    native.replies.push({text: 'quick'})
+    const body = JSON.parse(await local.localChatBodyWithin({messages: [{role: 'user', content: 'q'}]}, 5000))
+    assert.equal(body.choices[0].message.content, 'quick')
+  }
+  console.log('local-model: Vera.Ask and Vera.Live are answered in time or told no')
+
+  // Switched off, its memory is let go once what was asked is written; switched on again meanwhile, it is kept; and it loads again.
+  {
+    native.replies.push({text: 'w'.repeat(60), slow: true})
+    const inits = native.inits
+    const last = local.localChat({messages: [{role: 'user', content: 'last'}]}, () => {})
+    await local.releaseLocalModel()
+    assert.equal(native.frees, 0, 'on: kept')
+    settings.localModel = ''
+    const freed = local.releaseLocalModel()
+    await last
+    await freed
+    assert.equal(native.frees, 1)
+    await local.releaseLocalModel()
+    assert.equal(native.frees, 1, 'nothing to let go twice')
+    settings.localModel = '1'
+    native.replies.push({text: 'again'})
+    await local.localChatBody({messages: [{role: 'user', content: 'q'}]})
+    assert.equal(native.inits, inits + 1, 'loaded anew')
+  }
+  console.log('local-model: switched off, the memory is let go')
+
+  // The released model is asked as it was trained: neither signatures nor collapsed programs, until a release says so.
+  {
+    const {localRequest} = loadVera('LocalRequest')
+    const S = loadVera('LocalSignatures')
+    const lp = loadVera('LocalPrompt')
+    const messages = [{role: 'system', content: lp.EDIT_SYSTEM}, {role: 'user', content: 'The program:\nx\n\nThe change asked for now: add a button to edit an entry'}]
+    S.setRequestIndexText('{"version":"v","names":["ui.Button"],"requests":[["let me edit an entry",[0]]]}')
+    assert.equal(local.LOCAL_MODEL.requestsV2, false)
+    assert.equal(localRequest(messages, false)[1].content, messages[1].content)
+    assert.ok(localRequest(messages, true)[1].content.includes('ui.Button('))
+    S.setRequestIndex(null)
+  }
+  console.log('local-model: the release decides the form of its requests')
+
+  // A download that ends in no 'complete' and no 'fail' is given up and can be asked for again.
+  {
+    const tasks = []
+    const fsStub = globalThis.__veraModules['@kit.CoreFileKit'].fileIo
+    const statSync = fsStub.statSync
+    fsStub.statSync = () => { throw Error('absent') }
+    downloads.push = t => { tasks.push(t) }
+    local.setDownloadStallMs(30)
+    assert.equal(await local.downloadLocalModel({}, () => {}), false, 'nothing came')
+    assert.equal(tasks.length, 1)
+    assert.equal(tasks[0].config.enableMetered, false)
+    assert.ok(tasks[0].deleted, 'the task is not left running')
+    const removed = local.downloadLocalModel({}, () => {})
+    await new Promise(r => setTimeout(r, 5))
+    tasks[1].on_.remove()
+    assert.equal(await removed, false)
+    assert.ok(/was removed/.test(local.localModelStatus()))
+    const paused = local.downloadLocalModel({}, () => {})
+    await new Promise(r => setTimeout(r, 5))
+    tasks[2].on_.pause()
+    assert.equal(await paused, false)
+    assert.ok(/paused/.test(local.localModelStatus()))
+    local.setDownloadStallMs(local.DOWNLOAD_STALL_MS)
+    fsStub.statSync = statSync
+  }
+  console.log('local-model: a stalled download is given up')
   console.log('local-model: all cases pass')
 }
 run().catch(e => { console.error(e); process.exit(1) })
