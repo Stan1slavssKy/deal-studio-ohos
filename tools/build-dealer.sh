@@ -34,6 +34,7 @@ target=aarch64-unknown-linux-ohos
 (
   cd "$dealer"
   rustup target add "$target" >/dev/null
+  CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
   CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_LINKER="$clang" \
   CC_aarch64_unknown_linux_ohos="$clang" \
   AR_aarch64_unknown_linux_ohos="$native/llvm/bin/llvm-ar" \
