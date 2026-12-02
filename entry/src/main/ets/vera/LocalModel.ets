@@ -36,7 +36,7 @@ import { LOCAL_MODEL, LocalModelAdapter, localModelConfigError } from './LocalMo
 import { settings } from './SettingsStore'
 import { OperationCancellation, OperationController, isCancelled, cancellationError, throwIfCancelled } from './OperationCancellation'
 
-/** The model's download size, as people read it: '529 MB'. */
+/** The model's download size in MB, the base and its adapters together, from the sizes local-model.json gives. */
 export function localModelSize(): string {
   let bytes = LOCAL_MODEL.bytes
   for (let a of LOCAL_MODEL.adapters) { bytes += a.bytes }

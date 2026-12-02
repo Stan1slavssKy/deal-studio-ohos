@@ -7,11 +7,8 @@
  *
  * The file can choose only among what the code knows: the templates in LOCAL_MODEL_TEMPLATES and the adapters in
  * LOCAL_MODEL_ADAPTERS (when each is put on: LocalModel.adapterFor). Anything else, or a value missing or malformed, is
- * refused whole: the phone then has no on-device model, and says why (localModelConfigError).
- *
- *   {"name": "...", "label": "...", "template": "qwen3.5", "nCtx": 16384,
- *    "requestsV2": true, "requestIndex": "370a6e0e8d0d", "rewrites": false,
- *    "files": {"base": {"url": "https://...", "bytes": 529296864, "sha256": "..."}, "refine": {...}, "repair": {...}}}
+ * refused whole: the phone then has no on-device model, and says why (localModelConfigError). The fields are those of
+ * LocalModelRelease below, the files under "files": "base" and an adapter's name, each {"url", "bytes", "sha256"}.
  *
  * Imports nothing of the app's, so SettingsStore can read the model's name from here.
  */
