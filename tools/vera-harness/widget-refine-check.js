@@ -542,7 +542,7 @@ console.log('PASS widget refinement: additive preservation, signature, catalogue
         destroy() {}
       })},
       withoutWidgetRequests, WIDGET_ASK, TAB_WIDGET: 'widget', TAB_PREVIEW: 'preview', KeyboardAvoidMode: {RESIZE: 'resize'},
-      settings: {init() {}, getMode: () => 'DeepSeek', getModel: () => 'test', useJevProxy: () => false,
+      settings: {init() {}, getMode: () => 'DeepSeek', getModel: () => 'test', getCloudModel: () => 'test', useLocalModel: () => false, useJevProxy: () => false,
         hasServerUrl: () => true, getBaseUrl: () => 'https://fixture.invalid'},
       MODE_DEEPSEEK: 'DeepSeek', MODE_LOCAL: 'Local', MODE_SERVER: 'Server', UI_SELECT_MODE: 'full', UI_SELECT_FULL: 'full',
       MAX_RETRIES: 3, GenerateRequest, GenerateResult, throwIfCancelled,

@@ -88,7 +88,7 @@ export function writeText(path: string, content: string): void {
  * The fine-tuned model that answers the cloud's requests on the phone when useLocalModel() is on (LocalModel.ets).
  * Its name stands in for the cloud model's wherever one is shown or recorded.
  */
-export const LOCAL_MODEL_NAME: string = 'vera-qwen3.5-0.8b-epoch2'  // LocalModel.LOCAL_MODEL.name
+export const LOCAL_MODEL_NAME: string = 'vera-v2-qwen3.5-0.8b-base'  // LocalModel.LOCAL_MODEL.name
 
 /** How a new app is generated: a cloud model, vera-server, or the model on the phone. */
 export const MODE_DEEPSEEK: string = 'deepseek'

@@ -1,6 +1,6 @@
 /**
  * The on-device model in place of the cloud: vera-tuning's Qwen3.5-0.8B, fine-tuned on the app's own requests
- * (github.com/egavrin/vera-tuning, release vera-qwen3.5-0.8b-epoch2; LOCAL_MODEL below), run by llama.cpp on the
+ * (github.com/egavrin/vera-tuning; LOCAL_MODEL below, VERA v2 from Hugging Face), run by llama.cpp on the
  * phone's CPU. The release before it, Qwen2.5-Coder-0.5B, is described beside it and reads the other chat template.
  *
  * It answers the very chat-completions requests the cloud would have got, so nothing above the transport changes:
@@ -31,7 +31,7 @@ import { fileIo as fs } from '@kit.CoreFileKit'
 import { nativeChatFree, nativeChatInit, nativeChatRun, nativeChatStop, NativeChatReply } from './LlamaEngine'
 import { describeRequest } from './LocalPrompt'
 import { localRequest } from './LocalRequest'
-import { renderQwenPrompt, parseQwenReply, renderQwen35Prompt, parseQwen35Reply, answerStart, shownSoFar, QwenReply } from './QwenTemplate'
+import { renderQwenPrompt, parseQwenReply, renderQwen35Prompt, parseQwen35Reply, qwen35Answer, answerStart, shownSoFar, QwenReply } from './QwenTemplate'
 import { LOCAL_MODEL_NAME, settings } from './SettingsStore'
 import { OperationCancellation, OperationController, isCancelled, cancellationError, throwIfCancelled } from './OperationCancellation'
 
@@ -62,9 +62,16 @@ export class LocalModelRelease {
    * collapsed programs (LocalPassthrough.ets, AgentAppHost). A release without it is asked as data v1 was: none of them.
    */
   requestsV2: boolean = false
+  /**
+   * Writes a plain program again whole, with a change made, well enough to be offered when edits of it failed
+   * (AgentSurfaceEdit's rewriteProgram, GeneratePage's refineByEdits). No release is yet: epoch2 passed 0 of 26 such
+   * rewrites on the host, and VERA v2 was not measured on them apart, so it would only add minutes before the same "Not changed".
+   */
+  rewrites: boolean = false
 }
 
-function release(name: string, template: string, label: string, bytes: number, sha256: string): LocalModelRelease {
+/** A release of vera-tuning's GitHub releases, or from `url` when it is published elsewhere (Hugging Face). */
+function release(name: string, template: string, label: string, bytes: number, sha256: string, url: string = ''): LocalModelRelease {
   let r = new LocalModelRelease()
   r.name = name
   r.template = template
@@ -72,7 +79,7 @@ function release(name: string, template: string, label: string, bytes: number, s
   r.bytes = bytes
   r.sha256 = sha256
   r.file = name + '-Q4_K_M.gguf'
-  r.url = 'https://github.com/egavrin/vera-tuning/releases/download/' + name + '/' + r.file
+  r.url = url.length > 0 ? url : 'https://github.com/egavrin/vera-tuning/releases/download/' + name + '/' + r.file
   return r
 }
 
@@ -82,17 +89,23 @@ export function withRequestsV2(r: LocalModelRelease): LocalModelRelease {
   return r
 }
 
+/** The release, measured to write a program again that passes (LocalModelRelease.rewrites). */
+export function withRewrites(r: LocalModelRelease): LocalModelRelease {
+  r.rewrites = true
+  return r
+}
+
 /**
  * The release with an adapter: vera-tuning's train/run.sh writes refine-lora.gguf and repair-lora.gguf. Chain it onto the release
  * that has them: withAdapter(release(...), 'refine', 20467968, 'sha256').
  */
-export function withAdapter(r: LocalModelRelease, name: string, bytes: number, sha256: string): LocalModelRelease {
+export function withAdapter(r: LocalModelRelease, name: string, bytes: number, sha256: string, url: string = ''): LocalModelRelease {
   let a = new LocalModelAdapter()
   a.name = name
   a.bytes = bytes
   a.sha256 = sha256
   a.file = r.name + '-' + name + '-lora.gguf'
-  a.url = 'https://github.com/egavrin/vera-tuning/releases/download/' + r.name + '/' + name + '-lora.gguf'
+  a.url = url.length > 0 ? url : 'https://github.com/egavrin/vera-tuning/releases/download/' + r.name + '/' + name + '-lora.gguf'
   r.adapters.push(a)
   return r
 }
@@ -101,8 +114,20 @@ export const QWEN35_08B: LocalModelRelease = release('vera-qwen3.5-0.8b-epoch2',
   529296768, '2c062aa45d4ceae6f9f88f659522dfaebbca73cc20423b19afc56c29f8b16c16')
 export const QWEN25_05B: LocalModelRelease = release('vera-qwen2.5-coder-0.5b-epoch5', 'qwen2.5',
   'Fine-tuned Qwen2.5-Coder 0.5B', 397807392, 'f0d9cd1b61bdfb62a6e1deced633042bdb78b43b15ac5f9c8366340b5ca8071e')
+/** Hugging Face, pinned to one revision: a later push there does not change what the phone checks the files against. */
+const VERA_V2_ROOT: string =
+  'https://huggingface.co/egavrin/vera-v2-qwen3.5-0.8b-base/resolve/9ca127c48d22820faa60f083b40fa4d34813f31d/'
+/**
+ * VERA v2: Qwen3.5-0.8B fine-tuned whole on data/v2's language set (epoch 3), and the refine and repair LoRA adapters over it,
+ * asked in data/v2's form (requestsV2: signatures, call hints, collapsed programs; local-requests.json index 370a6e0e8d0d).
+ */
+export const VERA_V2_08B: LocalModelRelease = withAdapter(withAdapter(withRequestsV2(release('vera-v2-qwen3.5-0.8b-base',
+  'qwen3.5', 'VERA v2 Qwen3.5 0.8B', 529296864, 'ab3045821e7cd309c9a331012271be54b74674b8e4d766beda7e2d541005d671',
+  VERA_V2_ROOT + 'base-q4_k_m.gguf')),
+  'refine', 20468032, 'df3dd039992319713ad2de9e249187de3cc6f3efc4561506a68a8a05e8c3cbb3', VERA_V2_ROOT + 'refine/refine-lora.gguf'),
+  'repair', 20468032, 'c0f2505b76111635aa4d79badcefa8f20886efc9b0a9c0c76a5f8eff992c58bd', VERA_V2_ROOT + 'repair/repair-lora.gguf')
 /** The model the phone uses. */
-export const LOCAL_MODEL: LocalModelRelease = QWEN35_08B
+export const LOCAL_MODEL: LocalModelRelease = VERA_V2_08B
 export const LOCAL_MODEL_FILE: string = LOCAL_MODEL.file
 export const LOCAL_MODEL_URL: string = LOCAL_MODEL.url
 export const LOCAL_MODEL_BYTES: number = LOCAL_MODEL.bytes
@@ -286,13 +311,16 @@ export function localChat(payload: Record<string, Object>, onShown: (piece: stri
     out.reply = parseReply(native.text, tools)
     // The text outside the calls and past a leading <think> block; without either, the reply as written.
     out.content = out.reply.content
-    if (!toolsCallable) {
-      // Tools were shown but not offered this round: a call the model wrote anyway is dropped, its text kept.
+    if (!toolsCallable && out.reply.toolCalls.length > 0) {
+      // Tools were shown but not offered this round: a call the model wrote anyway is not made, and its text stays the answer.
       out.reply.toolCalls = []
+      out.content = LOCAL_MODEL.template === 'qwen3.5' ? qwen35Answer(native.text) : native.text
+      out.reply.content = out.content
     }
     // The text not yet shown: the tail, or nothing when what was shown is not how the text begins.
     let before = start < 0 ? '' : written.substring(start, shown)
     if (out.content.length > before.length && out.content.startsWith(before)) { onShown(out.content.substring(before.length)) }
+    // An unfinished call is no call (QwenTemplate's readCall35), so a reply the limit cut inside one stays 'length'.
     out.finishReason = out.reply.toolCalls.length > 0 ? 'tool_calls' : (native.finish === 'length' ? 'length' : 'stop')
     out.inputTokens = native.inputTokens
     out.cachedTokens = native.cachedTokens
@@ -301,7 +329,8 @@ export function localChat(payload: Record<string, Object>, onShown: (piece: stri
     out.decodeMs = native.decodeMs
     lastStatus = 'On-device model: ' + native.inputTokens.toString() + ' tokens in (' + native.cachedTokens.toString() +
       ' kept), ' + native.outputTokens.toString() + ' out, ' + Math.round(native.prefillMs + native.decodeMs).toString() + ' ms'
-    console.info('VERA-LOCAL ' + lastStatus)
+    let adapter = params['adapter'] as string
+    console.info('VERA-LOCAL ' + lastStatus + ' adapter=' + (adapter.length > 0 ? adapter : 'none') + ' finish=' + out.finishReason)
     return out
   })
 }

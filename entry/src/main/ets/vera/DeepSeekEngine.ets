@@ -144,6 +144,10 @@ export class SideAnswer {
  */
 export class SideCall {
   purpose: string = ''
+  /** The model that answered it: a run that plans in the cloud and writes on the phone has calls of both (CLOUD_ONLY). */
+  model: string = ''
+  /** Answered by the model on the phone (LocalModel.ets): no API cost. */
+  onPhone: boolean = false
   ms: number = 0
   inputTokens: number = 0
   cachedTokens: number = 0
@@ -593,6 +597,9 @@ export class DeepSeekEngine {
   lastInputTokens(): number { return this.inputTokens }
 
   private sideCalls: SideCall[] = []
+  /** Who the last request went to (streamOnce), set before it is sent, so a call that failed is put down to it too. */
+  private lastModel: string = ''
+  private lastOnPhone: boolean = false
   private sideCallOwners: Map<SideCall, OperationCancellation> = new Map<SideCall, OperationCancellation>()
   /** Forget the small calls of the previous run; the Generate screen calls it when a run starts. */
   clearSideCalls(): void {
@@ -616,6 +623,8 @@ export class DeepSeekEngine {
   private recordSideCall(purpose: string, startedAt: number, turn: StreamTurn | null): void {
     let call = new SideCall()
     call.purpose = purpose
+    call.model = this.lastModel
+    call.onPhone = this.lastOnPhone
     call.ms = Date.now() - startedAt
     if (turn !== null) {
       call.inputTokens = turn.inputTokens
@@ -1138,6 +1147,8 @@ export class DeepSeekEngine {
     let pending: Map<number, ToolCallAccumulator> = new Map<number, ToolCallAccumulator>()
 
     let local = settings.useLocalModel() && CLOUD_ONLY.indexOf(src) < 0
+    this.lastOnPhone = local
+    this.lastModel = local ? settings.getModel() : settings.getCloudModel()
     if (!local && key.length === 0) {
       throw new Error('The plan is written by the cloud model, and there is no cloud key. Send one with: aa start -a EntryAbility ' +
         '-b com.vera.probe.dyn --ps deepseekKey <key> (or --ps cloudKey <key>)')

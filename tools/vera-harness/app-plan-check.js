@@ -114,6 +114,15 @@ async function main() {
   assert.deepEqual(refine.removedAppScreens(built.agent.source, flat), ['notes', 'editor'])
   assert.match(refine.smokeRefinement(flat, built.agent.source), /Missing planned screen function/); checks++
   assert.equal(refine.smokeRefinement(flat, built.agent.source, ['notes', 'editor']), ''); assert.match(refine.appRefinementNote(built.agent.source), /c_view_editor/); checks++
+  // Any change refineByEdits would keep -- the section, edits, the whole program written again -- is held to the same
+  // screens check (PR #70 review): a refused removal leaves the program as it was, an allowed one is kept, and a single
+  // screen app is not asked about at all.
+  { const asked = []; const confirm = async removed => { asked.push(removed); return [] }
+    assert.match(await refine.refinementKept(built.agent.source, flat, confirm), /Missing planned screen function/)
+    assert.deepEqual(asked, [['notes', 'editor']]); checks++
+    assert.equal(await refine.refinementKept(built.agent.source, flat, async removed => removed.slice()), ''); checks++
+    assert.equal(await refine.refinementKept(built.agent.source, compileVeraSource(built.agent.source), confirm), ''); assert.deepEqual(asked.at(-1), []); checks++
+    assert.equal(await refine.refinementKept(flattened, flat, async () => { throw Error('asked about a single screen') }), ''); checks++ }
   for (const separator of [' ', ' // declaration separator\n']) {
     const sameLine = built.agent.source.replace(/}\s*function /g, '}' + separator + 'function ')
     assert.deepEqual(refine.sourceScreenIds(sameLine), ['home', 'notes', 'editor'])

@@ -303,19 +303,33 @@ function readValue(raw: string, type: string): Object | null {
   try { return JSON.parse(raw) as Object } catch (_e) { return raw }
 }
 
+const FUNCTION_CLOSE: string = '</function>'
+const PARAMETER_OPEN: string = '<parameter='
+
+/**
+ * A call, or null when it is not one: a function the model did not finish writing -- no </function>, or a parameter
+ * left open, as when the token limit ends the reply inside it -- is not made with the arguments it got so far. Only the
+ * outer </tool_call> may be missing.
+ */
 function readCall35(body: string, tools: Object[] | null): QwenToolCall | null {
   let head = /^<function=([^>\n]+)>/.exec(body)
   if (head === null) { return null }
+  let end = body.indexOf(FUNCTION_CLOSE)
+  if (end < 0) { return null }
+  let inner = body.substring(0, end)
   let call = new QwenToolCall()
   call.name = head[1].trim()
   let args: Record<string, Object | null> = {}
   let param = /<parameter=([^>\n]+)>\n?([\s\S]*?)\n?<\/parameter>/g
-  let found = param.exec(body)
+  let read = 0
+  let found = param.exec(inner)
   while (found !== null) {
     let key = found[1].trim()
     args[key] = readValue(found[2], paramType(tools, call.name, key))
-    found = param.exec(body)
+    read++
+    found = param.exec(inner)
   }
+  if (inner.split(PARAMETER_OPEN).length - 1 !== read) { return null }
   call.arguments = JSON.stringify(args)
   return call
 }
@@ -338,13 +352,17 @@ export function answerStart(reply: string): number {
   return at < reply.length ? at : -1
 }
 
-export function parseQwen35Reply(reply: string, tools: Object[] | null): QwenReply {
-  // Thinking is off, but an empty block written anyway is not part of the answer.
-  let written = reply
-  let lead = written.replace(/^\s+/, '')
+/** A Qwen3.5 reply past a leading <think>...</think> block: thinking is off, but an empty block written anyway is not part of the answer. */
+export function qwen35Answer(reply: string): string {
+  let lead = reply.replace(/^\s+/, '')
   if (lead.startsWith(THINK_OPEN) && lead.indexOf(THINK_CLOSE) >= 0) {
-    written = lead.substring(lead.indexOf(THINK_CLOSE) + THINK_CLOSE.length).replace(/^\n+/, '')
+    return lead.substring(lead.indexOf(THINK_CLOSE) + THINK_CLOSE.length).replace(/^\n+/, '')
   }
+  return reply
+}
+
+export function parseQwen35Reply(reply: string, tools: Object[] | null): QwenReply {
+  let written = qwen35Answer(reply)
   let out = new QwenReply()
   let rest: string[] = []
   let at = 0

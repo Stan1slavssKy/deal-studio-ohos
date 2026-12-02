@@ -88,6 +88,15 @@ assert.equal(q.renderQwen35Prompt([{role: 'user', content: 'U'}], []), '<|im_sta
   const broken = q.parseQwen35Reply('a <tool_call>{"name": "x"}</tool_call> b', tools)
   assert.equal(broken.toolCalls.length, 0)
   assert.equal(broken.content, 'a <tool_call>{"name": "x"}</tool_call> b', 'a block that does not read stays text')
+  // Cut by the token limit inside the call: never a call with the arguments written so far (PR #70 review).
+  for (const cut of ['<tool_call>\n<function=web_search>\n<parameter=query>\nMercedes',
+                     '<tool_call>\n<function=web_search>\n<parameter=query>\nMercedes\n</parameter>\n',
+                     '<tool_call>\n<function=web_search>\n<parameter=query>\na\n</parameter>\n<parameter=n>\n3',
+                     '<tool_call>\n<function=web_search>\n<parameter=query>\nMercedes\n</function>\n</tool_call>']) {
+    const r = q.parseQwen35Reply('Looking.\n\n' + cut, tools)
+    assert.equal(r.toolCalls.length, 0, 'an unfinished call is not made: ' + JSON.stringify(cut))
+    assert.equal(r.content, 'Looking.\n\n' + cut, 'and stays text')
+  }
 }
 console.log('qwen-template: unit cases pass')
 

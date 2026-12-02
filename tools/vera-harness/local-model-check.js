@@ -54,7 +54,7 @@ globalThis.__veraModules = {
   }}},
   'libllama.so': {default: native},
   // The model file is "there" and whole.
-  '@kit.CoreFileKit': {fileIo: {statSync: () => ({size: 529296768}), mkdirSync() {}, unlinkSync() {}}},
+  '@kit.CoreFileKit': {fileIo: {statSync: path => ({size: String(path).endsWith('-lora.gguf') ? 20468032 : 529296864}), mkdirSync() {}, unlinkSync() {}}},
   // The cloud's stream is decoded as the phone decodes it (the plan's request, below).
   '@kit.ArkTS': {util: {TextDecoder: {create: () => { const d = new TextDecoder(); return {decodeToString: (bytes, o) => d.decode(bytes, o)} }}}},
 }
@@ -78,7 +78,7 @@ assert.equal(settings.useLocalModel(), true)
 assert.equal(settings.hasApiKey(), true, 'a change needs no cloud key')
 assert.equal(settings.hasCloudKey(), false, 'a new screen\'s plan does')
 assert.equal(settings.isDeepSeek(), false, 'no thinking fields for the model on the phone')
-assert.equal(settings.getModel(), 'vera-qwen3.5-0.8b-epoch2')
+assert.equal(settings.getModel(), 'vera-v2-qwen3.5-0.8b-base')
 assert.equal(settings.getCloudModel(), 'deepseek-flash')
 assert.equal(settings.providerLabel(), 'On-device')
 local.initLocalModel('/data/files')
@@ -129,6 +129,19 @@ const run = async () => {
     const c = await local.localChatStream({messages: [{role: 'user', content: 'U'}], tools: [{type: 'function', function: {name: 'web_search'}}], tool_choice: 'none'}, l => lines.push(l))
     assert.equal(c.reply.toolCalls.length, 0)
     assert.equal(c.finishReason, 'stop')
+    assert.equal(c.content, '<tool_call>\n<function=web_search>\n</function>\n</tool_call>', 'its text stays the answer')
+  }
+  // Cut by the limit inside a parameter: no tool round with an argument the model never finished; it stays 'length'.
+  {
+    const lines = []
+    native.replies.push({text: 'Let me look.\n\n<tool_call>\n<function=web_search>\n<parameter=query>\nMercedes', finish: 'length'})
+    const tools = [{type: 'function', function: {name: 'web_search', parameters: {type: 'object', properties: {query: {type: 'string'}}, required: ['query']}}}]
+    const c = await local.localChatStream({messages: [{role: 'user', content: 'U'}], tools, stream: true}, l => lines.push(l))
+    assert.equal(c.reply.toolCalls.length, 0)
+    assert.equal(c.finishReason, 'length')
+    const chunks = lines.filter(l => l !== 'data: [DONE]').map(l => JSON.parse(l.substring(6)))
+    assert.equal(chunks.flatMap(c => c.choices).flatMap(c => c.delta && c.delta.tool_calls || []).length, 0)
+    assert.equal(chunks.flatMap(c => c.choices).find(c => c.finish_reason).finish_reason, 'length')
   }
   console.log('local-model: tool calls are read out of the reply and never shown as text')
 
@@ -225,6 +238,7 @@ const run = async () => {
       }
     }
     const before = native.prompts.length
+    deepseek.clearSideCalls()
     settings.apiKey = ''
     assert.equal(await deepseek.extractSketch('PLAN SYSTEM', 'Tip calculator', () => {}), null, 'no cloud key: no plan')
     settings.apiKey = 'sk-test'
@@ -241,6 +255,9 @@ const run = async () => {
     await deepseek.extractTemplateAnswer('SYS', 'USER', 100, 'Holes')
     assert.equal(native.prompts.length, before + 1)
     assert.equal(sent.length, 1)
+    // Each call is put down to whoever answered it, so the run is priced and named per call, not by the switch (PR #70 review).
+    const calls = deepseek.getSideCalls().map(c => [c.purpose, c.model, c.onPhone, c.ok])
+    assert.deepEqual(calls, [['Plan of needs', 'deepseek-flash', false, false], ['Plan of needs', 'deepseek-flash', false, true], ['Holes', 'vera-v2-qwen3.5-0.8b-base', true, true]])
     settings.apiKey = ''
     delete globalThis.__veraHttp
   }
@@ -263,7 +280,9 @@ const run = async () => {
     const n = native.params.length
     native.replies.push({text: 'ok'})
     await local.localChatBody({messages: change})
-    assert.equal(native.params[n].adapter, '', 'the release the phone uses has none, so none is asked for')
+    assert.equal(native.params[n].adapter, 'refine', 'the release the phone uses (VERA v2) has both: a change goes to refine')
+    assert.deepEqual(LOCAL_MODEL.adapters.map(x => [x.name, x.file]), [['refine', LOCAL_MODEL.name + '-refine-lora.gguf'], ['repair', LOCAL_MODEL.name + '-repair-lora.gguf']])
+    assert.ok(LOCAL_MODEL.adapters.every(x => x.url.startsWith('https://huggingface.co/egavrin/vera-v2-qwen3.5-0.8b-base/resolve/9ca127c')), 'pinned to one revision')
     const r = withAdapter(Object.assign(Object.create(Object.getPrototypeOf(LOCAL_MODEL)), LOCAL_MODEL, {adapters: []}), 'refine', 10, 'ab')
     assert.deepEqual(r.adapters.map(x => [x.name, x.bytes, x.file]), [['refine', 10, LOCAL_MODEL.name + '-refine-lora.gguf']])
   }
@@ -326,14 +345,15 @@ const run = async () => {
   }
   console.log('local-model: switched off, the memory is let go')
 
-  // The released model is asked as it was trained: neither signatures nor collapsed programs, until a release says so.
+  // A release is asked as it was trained: data v1's form without signatures, data v2's with them (VERA v2, the one the phone uses).
   {
     const {localRequest} = loadVera('LocalRequest')
     const S = loadVera('LocalSignatures')
     const lp = loadVera('LocalPrompt')
     const messages = [{role: 'system', content: lp.EDIT_SYSTEM}, {role: 'user', content: 'The program:\nx\n\nThe change asked for now: add a button to edit an entry'}]
     S.setRequestIndexText('{"version":"v","names":["ui.Button"],"requests":[["let me edit an entry",[0]]]}')
-    assert.equal(local.LOCAL_MODEL.requestsV2, false)
+    assert.equal(local.LOCAL_MODEL.requestsV2, true)
+    assert.equal(local.QWEN35_08B.requestsV2, false, 'epoch2 was trained on data v1')
     assert.equal(localRequest(messages, false)[1].content, messages[1].content)
     assert.ok(localRequest(messages, true)[1].content.includes('ui.Button('))
     S.setRequestIndex(null)

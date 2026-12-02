@@ -130,9 +130,10 @@ they are answered by the configured cloud model instead of TypeSafe, reusing the
 same `apiBase` / `apiModel` / `cloudKey`.
 
 `--ps localModel 1` answers every one of those requests on the phone instead (`--ps localModel 0` goes back; also
-the gear > **On-device model**): vera-tuning's fine-tuned Qwen3.5-0.8B (release
-`vera-qwen3.5-0.8b-epoch2`, 529 MB, downloaded once into `{filesDir}/models` and checked against its SHA-256;
-`LOCAL_MODEL` in `LocalModel.ets`, beside the earlier Qwen2.5-Coder-0.5B), run by llama.cpp on the CPU. Three in four
+the gear > **On-device model**): VERA v2, Qwen3.5-0.8B fine-tuned on vera-tuning's data/v2 with its `refine` and
+`repair` LoRA adapters (Hugging Face `egavrin/vera-v2-qwen3.5-0.8b-base`, pinned to one revision; 529 + 2 x 20 MB,
+downloaded once into `{filesDir}/models` and checked against their SHA-256; `LOCAL_MODEL` in `LocalModel.ets`, beside
+the earlier epoch2 and Qwen2.5-Coder-0.5B), run by llama.cpp on the CPU. Three in four
 of Qwen3.5's layers are recurrent, so a shared prompt beginning is kept only up to a checkpoint of their state, taken
 every 512 tokens (`llama_chat.h`, at most 12 of ~19 MB). The plan of needs stays with the cloud model. The pipeline does not change, only the transport: `LocalModel.ets` takes the
 chat-completions payload DeepSeekEngine, VeraChat, VeraAsk and VeraLive already build, renders it in the model's chat
@@ -145,9 +146,10 @@ index as vera-tuning's `data/v2/request-index.json`); the required parameters in
 found (`LocalCallHints.ets`); programs to edit or repair collapsed, with `__PASSTHROUGH__` for the fields a handler keeps
 (`LocalPassthrough.ets`, filled out before they are checked or kept). vera-tuning's examples are rendered by this same code,
 for the model trained on `data/v2`: they apply only to a release with `LocalModelRelease.requestsV2` (`withRequestsV2`,
-`LocalRequest.ets`), which the released epoch2, trained on the requests without them, does not have. A release may have LoRA
-adapters (`LocalModelRelease.adapters`, `adapterFor`): `refine` answers a change, `repair` a quoted failure, the model alone the rest; none
-is listed yet. Changing the adapter drops the kept prompt. Checks:
+`LocalRequest.ets`), which VERA v2 has and epoch2, trained on the requests without them, does not. LoRA adapters
+(`LocalModelRelease.adapters`, `adapterFor`): `refine` answers a change, `repair` a quoted failure, the model alone the rest;
+`adapter=` in the `VERA-LOCAL` line says which. Changing the adapter drops the kept prompt. The whole program written again
+after failed edits is offered only by a release with `rewrites` (none yet). Checks:
 `local-signatures-check.js`, `local-call-hints-check.js`, `local-passthrough-check.js`,
 `tools/vera-harness/qwen-template-check.js` (with `VERA_TUNING_DIR=~/work/vera/vera-tuning` it renders the held-out
 splits through transformers too and needs the same bytes), `local-model-check.js`, and the native side on the host
