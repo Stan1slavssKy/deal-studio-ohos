@@ -7,6 +7,8 @@ import { settings } from '../SettingsStore'
 import { trace, traceLookup } from '../VeraTiming'
 import { OperationCancellation } from '../OperationCancellation'
 import { checkWidgetProgramOffMain } from './WidgetCheckTask'
+import { noteLocalLanguage } from '../LocalPrompt'
+import { LOCAL_MODEL } from '../LocalModelConfig'
 
 export function appAgentHost(status: (text: string) => void, preview: (vbc2: string) => void,
     cancelled: () => boolean = (): boolean => false, language: string = '', surfaceGuide: string = '',
@@ -42,6 +44,9 @@ export function appAgentHost(status: (text: string) => void, preview: (vbc2: str
     }
   }
   host.language = language
+  host.collapse = settings.useLocalModel() && LOCAL_MODEL.requestsV2
+  // The on-device model was trained with the language cut out of the hole writers' system prompts (LocalPrompt.ets).
+  noteLocalLanguage(language)
   // Make widget plays the app's clock to check the card: off the UI thread, or a game that never rests freezes the app.
   host.checkWidget = checkWidgetProgramOffMain
   host.surfaceGuide = surfaceGuide

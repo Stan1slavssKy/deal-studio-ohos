@@ -9,6 +9,7 @@ import { OperationCancellation, throwIfCancelled } from '../OperationCancellatio
 import { AgentHost, checkAgent, agentCancellation } from './AgentHost'
 import { repairPrompt, applyRepair } from '../VeraRepair'
 import { compileVeraSource, CompileError } from '../VeraCompiler'
+import { collapseState, fillState } from '../LocalPassthrough'
 import { smokeRun } from '../VeraSmoke'
 import { NeedsPlan } from '../NeedsPlan'
 import { appContext, unboundAppAction } from './AgentAppContract'
@@ -73,7 +74,8 @@ export async function settleProgram(source: string, prompt: string, host: AgentH
     host.status('Repairing the program...')
     checkAgent(host)
     let language = host.language + (app === null ? '' : appContext(app) + '\nPreserve the named views, shared state and transitions when repairing the assembled program.\n' + describeComponents(['Screen', 'BackHandler']))
-    let repaired = await repairProgram(source, out.errors, prompt, language, host.askCode!, check, agentCancellation(host))
+    let repaired = await repairProgram(source, out.errors, prompt, language, host.askCode!, check, agentCancellation(host),
+      host.collapse && app === null)
     checkAgent(host)
     out.repair = repaired
     if (repaired.source.length > 0) {
@@ -95,11 +97,12 @@ export type ProgramCheck = (source: string) => string
 
 /** `check` is what the program is held to after each round: by default compiling and running once (checkProgram). */
 export async function repairProgram(source: string, errors: string, prompt: string, language: string,
-    ask: CodeAsk, check: ProgramCheck = checkProgram, cancellation?: OperationCancellation): Promise<Repaired> {
+    ask: CodeAsk, check: ProgramCheck = checkProgram, cancellation?: OperationCancellation, collapse: boolean = false): Promise<Repaired> {
   throwIfCancelled(cancellation)
   let out = new Repaired()
   let started = Date.now()
-  let current = source
+  // What the model is shown and edits: with `collapse` the program as it is kept in (LocalPassthrough.ets), filled out to be checked.
+  let current = collapse ? collapseState(source) : source
   let problem = errors
   for (let round = 0; round < ROUNDS && problem.length > 0; round++) {
     throwIfCancelled(cancellation)
@@ -111,7 +114,7 @@ export async function repairProgram(source: string, errors: string, prompt: stri
     let applied = applyRepair(current, reply)
     if (applied.source.length === 0) { problem = 'the edits did not apply: ' + applied.error; continue }
     current = applied.source
-    problem = check(current)
+    problem = check(collapse ? fillState(current) : current)
   }
   throwIfCancelled(cancellation)
   out.ms = Date.now() - started
@@ -119,7 +122,7 @@ export async function repairProgram(source: string, errors: string, prompt: stri
     out.failed = problem.split('\n')[0]
     return out
   }
-  out.source = current
-  out.vbc2 = compileVeraSource(current).vbc2
+  out.source = collapse ? fillState(current) : current
+  out.vbc2 = compileVeraSource(out.source).vbc2
   return out
 }

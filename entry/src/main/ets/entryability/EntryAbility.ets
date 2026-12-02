@@ -30,6 +30,8 @@ import { startedByApp, presentDevParameters, describeCaller } from '../component
 import { StageTrace, StateLifecycleDiag } from '../runtime/trace/StageTrace'
 import { InProcessHost } from '../runtime/InProcessHost'
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit'
+import { initLocalModel, localModelPresent, downloadLocalModel, releaseLocalModel } from '../vera/LocalModel'
+import { loadLocalModelConfig } from '../vera/LocalModelConfig'
 
 const DOMAIN = 0x0000
 
@@ -85,10 +87,13 @@ export default class EntryAbility extends UIAbility {
     // Before anything can be generated or compiled: the vocabulary a program is
     // allowed to use must not change underneath a program that is being written.
     loadCatalogFile(this.context.filesDir)
+    loadLocalModelConfig(this.context)
+    initLocalModel(this.context.filesDir)
     startPowerKeyProbe()
     this.extractProjectId(want)
     this.extractDevParameters(want)
     if (settings.useLocalSelector()) { localJev.prepare() }
+    this.fetchLocalModel()
     this.navigateToProject()
   }
 
@@ -184,6 +189,7 @@ export default class EntryAbility extends UIAbility {
       if (settings.useLocalSelector()) { localJev.prepare() }
       hilog.info(DOMAIN, 'VERA', 'Local Jev experimental mode: ' + String(settings.useLocalSelector()))
     }
+    this.extractLocalModel(want)
     this.extractExaKey(want)
     this.extractReasoningEffort(want)
     this.extractServerUrl(want)
@@ -394,6 +400,29 @@ export default class EntryAbility extends UIAbility {
     settings.init(this.context.filesDir)
     settings.setJevProxy(text)
     hilog.info(DOMAIN, 'VERA', 'Jev proxy flag updated from launch parameter')
+  }
+
+  /**
+   * Whether every model request is answered on the phone (LocalModel.ets) instead of by the cloud:
+   *     --ps localModel 1      (and --ps localModel 0 to go back)
+   * Kept like the others. The first time it is on, the model file is downloaded (fetchLocalModel).
+   */
+  private extractLocalModel(want: Want): void {
+    let v = (want.parameters as Record<string, Object>)['localModel']
+    if (typeof v !== 'string' || (v as string).trim().length === 0) { return }
+    let on = (v as string).trim() === '1'
+    settings.init(this.context.filesDir)
+    settings.setLocalModel(on)
+    hilog.info(DOMAIN, 'VERA', 'On-device model ' + (on ? 'on' : 'off') + ' from launch parameter')
+    if (!on) { releaseLocalModel() }
+    this.fetchLocalModel()
+  }
+
+  /** While the on-device model is on and its file is not here yet, it is downloaded once in the background. */
+  private fetchLocalModel(): void {
+    settings.init(this.context.filesDir)
+    if (!settings.useLocalModel() || localModelPresent()) { return }
+    downloadLocalModel(this.context, (status: string): void => { hilog.info(DOMAIN, 'VERA', status) })
   }
 
   /**

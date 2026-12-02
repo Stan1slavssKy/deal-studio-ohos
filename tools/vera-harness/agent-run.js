@@ -74,6 +74,16 @@ function askLocal(body) {
 }
 // -t: the temperature of the hole writers (catalogue holes and sections), for more than one sample of a request; the plan stays at 0.
 const holeTemperature = Number(option('-t', '0'))
+// --local URL: every hole writer's call (everything but the plan and the change proposals) asked of the on-device model
+// served by llama-server at URL (its /completion), as the phone asks it with --ps localModel 1 (LocalModel.ets): the
+// language cut from the system prompt (LocalPrompt.ets), the request in Qwen3.5's chat template (QwenTemplate.ets),
+// temperature 0.2 and top_p 0.95 unless -t is given, a new seed each call, a context of 16384 tokens.
+// --local-requests v1|v2: the form of the requests the served model was trained on (LocalModelRelease.requestsV2: v2 has
+// signatures, filled call hints and collapsed programs); by default the form the phone's own release is asked in.
+const localUrl = option('--local', '')
+const localForm = option('--local-requests', '')
+if (localForm && !['v1', 'v2'].includes(localForm)) throw Error('--local-requests must be v1 or v2')
+const temperatureGiven = process.argv.includes('-t')
 // --lookups: the phone's function lookups, replayed (vera-tuning's tools/lookup-cache.js from the phone's trace "lookup" events).
 // A lookup the cache does not hold answers '' and is recorded as a miss in asks.jsonl, so a hole written without what the
 // phone would have shown is never trained on.
@@ -174,12 +184,54 @@ if (sharedPlanFile) loadVera('agent/AgentSurface').setSurfaceRouteEnabled(false)
 
 // One hole writer's call, recorded whole in log.asks in the order it was made, with the hole and fill events between them
 // (asks.jsonl): which reply was kept is read from those events afterwards (vera-tuning's export).
+const LOCAL_CONTEXT = 16384
+// The model's own description (rawfile/local-model.json), as the phone reads it.
+const localModelRequestsV2 = () => {
+  const config = loadVera('LocalModelConfig')
+  const error = config.useLocalModelConfig(fs.readFileSync(path.join(__dirname, '../../entry/src/main/resources/rawfile/local-model.json'), 'utf8'))
+  if (error) throw Error(error)
+  return config.LOCAL_MODEL.requestsV2
+}
+const requestsV2 = localUrl ? (localForm ? localForm === 'v2' : localModelRequestsV2()) : false
+if (localUrl) {
+  loadVera('LocalPrompt').noteLocalLanguage(language)
+  if (requestsV2) loadVera('LocalSignatures').setRequestIndexText(fs.readFileSync(path.join(__dirname, '../../entry/src/main/resources/rawfile/local-requests.json'), 'utf8'))
+}
+const localRequest = localUrl ? loadVera('LocalRequest').localRequest : null
+const qwen = localUrl ? loadVera('QwenTemplate') : null
+
+/** One request to the on-device model as the phone sends it; null when it does not fit its context, as the phone gives up. */
+async function localAsk(system, user, budget, meta) {
+  const messages = localRequest([{role: 'system', content: system}, {role: 'user', content: user}], requestsV2)
+  const cut = messages[0].content
+  const prompt = qwen.renderQwen35Prompt(messages, null)
+  const temperature = temperatureGiven ? holeTemperature : 0.2
+  Object.assign(meta, {model: 'local', localSystem: cut === system ? 'as sent' : cut.length < 200 ? cut : 'section rules (' + cut.length + ' chars)', temperature, requests: requestsV2 ? 'v2' : 'v1'})
+  const tok = await fetch(localUrl + '/tokenize', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({content: prompt, add_special: false, parse_special: true})})
+  const n = ((await tok.json()).tokens || []).length
+  if (n >= LOCAL_CONTEXT) {
+    Object.assign(meta, {finish: 'error', usage: {prompt_tokens: n, completion_tokens: 0},
+      localError: 'the request is ' + n + ' tokens, the model\'s context ' + LOCAL_CONTEXT})
+    return null
+  }
+  const res = await fetch(localUrl + '/completion', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({prompt, n_predict: Math.min(budget, LOCAL_CONTEXT - n), temperature, top_p: 0.95,
+      seed: Math.floor(Math.random() * 2147483647), cache_prompt: true, special: false})})
+  const body = await res.json()
+  if (!res.ok) throw Error('llama-server HTTP ' + res.status + ' ' + JSON.stringify(body).slice(0, 200))
+  const finish = body.stop_type === 'limit' ? 'length' : 'stop'
+  Object.assign(meta, {finish, usage: {prompt_tokens: body.tokens_evaluated, completion_tokens: body.tokens_predicted,
+    prompt_cache_hit_tokens: body.tokens_cached}, timings: body.timings})
+  return qwen.parseQwen35Reply(body.content, null).content
+}
+
 async function asked(log, task, system, user, budget, think) {
   const meta = {}
   const t = Date.now()
   const entry = {kind: 'ask', task, seq: log.seq++, temperature: holeTemperature, budget, think, system, user}
   try {
-    entry.reply = await deepseek(system, user, budget, false, think, holeTemperature, meta)
+    entry.reply = localUrl ? await localAsk(system, user, budget, meta) : await deepseek(system, user, budget, false, think, holeTemperature, meta)
     return entry.reply
   } catch (e) {
     entry.error = e.message
@@ -280,6 +332,8 @@ function host(log, dir) {
     return fill
   }
   h.language = language
+  // As AgentAppHost: the model on the phone edits a program's collapsed form when it was trained to.
+  h.collapse = requestsV2
   h.surfaceGuide = surfaceGuide
   h.worldGuide = worldGuide
   if (selector) h.cancelled = () => Boolean(requestLog.getStore().transport.failure)

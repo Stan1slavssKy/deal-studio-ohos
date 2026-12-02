@@ -696,7 +696,7 @@ function resolveInstanceText(text: string, idx: string, values: Map<string, stri
   return resolved
 }
 
-const PASSTHROUGH: string = '__PASSTHROUGH__'
+export const PASSTHROUGH: string = '__PASSTHROUGH__'
 
 function isIdentChar(c: string): boolean {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c === '_'
@@ -740,7 +740,7 @@ function keysSet(text: string, open: number, end: number): string[] {
  * already set. A block names its own fields and passes the rest through; a part that also sets another part's
  * field (an input that restarts the countdown) names that one too, and it is not passed through twice.
  */
-function fillPassthrough(text: string, fields: string[]): string {
+export function fillPassthrough(text: string, fields: string[]): string {
   let out = ''
   let opens: number[] = []
   let i = 0

@@ -73,6 +73,11 @@ export class AgentHost {
    * answer for the need, as text with each result's call; '' when nothing can be looked up (then nothing is called).
    */
   lookup: (need: string) => Promise<string> = async (_need: string): Promise<string> => ''
+  /**
+   * The model is the one on the phone: it is shown a program's handlers with __PASSTHROUGH__ for the fields they keep, and
+   * edits that (LocalPassthrough.ets). Nothing about the cloud's requests changes.
+   */
+  collapse: boolean = false
   /** The language as generation is shown it (the skill prompt with the UI catalogue), for the custom section. */
   language: string = ''
   /** How a full-canvas program is written (rawfile vera-surface-skill.txt), for a game; '' sends every request to the agent. */

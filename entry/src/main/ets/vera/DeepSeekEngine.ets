@@ -51,6 +51,7 @@ import { searchToolSchema, webSearch, SEARCH_TOOL_NAME, SEARCH_CHARS } from './V
 import { OperationCancellation, OperationController, isCancelled, throwIfCancelled, cancellationError } from './OperationCancellation'
 import { noteService, httpFailure, SERVICE_DEEPSEEK } from './ServiceHealth'
 import { noteTool } from './ToolLog'
+import { localChatStream } from './LocalModel'
 
 // Application generation uses this budget for both reasoning and source on every attempt.
 export const DEEPSEEK_GENERATION_MAX_TOKENS: number = 32768
@@ -110,6 +111,14 @@ const UI_NEEDS_PROMPT = "Extract only UI needs required by the request. Return a
  */
 const MAX_TOOL_ROUNDS = 4
 
+/**
+ * Requests the cloud model writes even when the model on the phone answers the rest (SettingsStore.useLocalModel): the
+ * plan of needs ('sketch') and the UI needs of the plain route ('uineeds'). The on-device model was never trained on
+ * them (vera-tuning data v1 has every model call but the plan), and on the phone it wrote plans that looped to the
+ * token limit, did not parse, or named no figure at all, which left the whole screen to one section.
+ */
+const CLOUD_ONLY: string[] = ['sketch', 'uineeds']
+
 /** One function call as it streams in: id and name arrive once, arguments in fragments. */
 class ToolCallAccumulator {
   id: string = ''
@@ -135,6 +144,10 @@ export class SideAnswer {
  */
 export class SideCall {
   purpose: string = ''
+  /** The model that answered it: a run that plans in the cloud and writes on the phone has calls of both (CLOUD_ONLY). */
+  model: string = ''
+  /** Answered by the model on the phone (LocalModel.ets): no API cost. */
+  onPhone: boolean = false
   ms: number = 0
   inputTokens: number = 0
   cachedTokens: number = 0
@@ -584,6 +597,9 @@ export class DeepSeekEngine {
   lastInputTokens(): number { return this.inputTokens }
 
   private sideCalls: SideCall[] = []
+  /** Who the last request went to (streamOnce), set before it is sent, so a call that failed is put down to it too. */
+  private lastModel: string = ''
+  private lastOnPhone: boolean = false
   private sideCallOwners: Map<SideCall, OperationCancellation> = new Map<SideCall, OperationCancellation>()
   /** Forget the small calls of the previous run; the Generate screen calls it when a run starts. */
   clearSideCalls(): void {
@@ -607,6 +623,8 @@ export class DeepSeekEngine {
   private recordSideCall(purpose: string, startedAt: number, turn: StreamTurn | null): void {
     let call = new SideCall()
     call.purpose = purpose
+    call.model = this.lastModel
+    call.onPhone = this.lastOnPhone
     call.ms = Date.now() - startedAt
     if (turn !== null) {
       call.inputTokens = turn.inputTokens
@@ -683,8 +701,7 @@ export class DeepSeekEngine {
   async generate(request: GenerateRequest, onToken: TokenCallback,
       onProgress: ProgressCallback = noProgress, cancellation?: OperationCancellation): Promise<GenerateResult> {
     throwIfCancelled(cancellation)
-    let key = settings.getApiKey()
-    if (key.length === 0) {
+    if (!settings.hasApiKey()) {
       throw new Error('No cloud API key. Send one with: aa start -a EntryAbility -b com.vera.probe.dyn --ps deepseekKey <key> (or --ps cloudKey <key>)')
     }
     let worker = this.newOperation(cancellation)
@@ -1129,6 +1146,61 @@ export class DeepSeekEngine {
     let turn = new StreamTurn()
     let pending: Map<number, ToolCallAccumulator> = new Map<number, ToolCallAccumulator>()
 
+    let local = settings.useLocalModel() && CLOUD_ONLY.indexOf(src) < 0
+    this.lastOnPhone = local
+    this.lastModel = local ? settings.getModel() : settings.getCloudModel()
+    if (!local && key.length === 0) {
+      throw new Error('The plan is written by the cloud model, and there is no cloud key. Send one with: aa start -a EntryAbility ' +
+        '-b com.vera.probe.dyn --ps deepseekKey <key> (or --ps cloudKey <key>)')
+    }
+    let body = this.buildBody(messages, temperature, maxTokens, tools, local)
+    turn.timing.bodyChars = body.length
+    turn.timing.sentAt = Date.now()
+    if (local) {
+      await this.sendLocal(body, turn, pending, onToken)
+    } else {
+      await this.sendHttp(key, body, turn, pending, onToken)
+    }
+    noteService(SERVICE_DEEPSEEK, true)
+
+    let toolCalls: ToolCallAccumulator[] = []
+    pending.forEach((tc: ToolCallAccumulator) => { toolCalls.push(tc) })
+    turn.toolCalls = toolCalls
+    turn.timing.endAt = Date.now()
+    turn.timing.finishReason = turn.finishReason
+    turn.timing.toolCalls = toolCalls.length
+    logTurn(src, round, turn.timing)
+    let calls: Object[] = []
+    for (let tc of toolCalls) {
+      let c: Record<string, Object> = {}
+      c['name'] = tc.name
+      c['arguments'] = tc.arguments
+      calls.push(c)
+    }
+    traceTurn(src, round, turn.timing, turn.reasoning, turn.content, calls, tools === TOOLS_AUTO)
+    return turn
+  }
+
+  /** The request answered on the phone (LocalModel.ets): its SSE lines go through the same reader as the cloud's. */
+  private async sendLocal(body: string, turn: StreamTurn, pending: Map<number, ToolCallAccumulator>,
+      onToken: TokenCallback): Promise<void> {
+    try {
+      await localChatStream(JSON.parse(body) as Record<string, Object>, (line: string): void => {
+        if (isCancelled(this.operationCancellation)) { return }
+        this.rawBody += line + '\n'
+        this.handleLine(line, turn, pending, onToken)
+      }, this.operationCancellation)
+    } catch (e) {
+      throwIfCancelled(this.operationCancellation)
+      noteService(SERVICE_DEEPSEEK, false, (e as Error).message)
+      throw new Error(settings.providerLabel() + ' request failed: ' + (e as Error).message)
+    }
+    throwIfCancelled(this.operationCancellation)
+  }
+
+  /** The request POSTed to the cloud, its stream read as it arrives. */
+  private async sendHttp(key: string, body: string, turn: StreamTurn, pending: Map<number, ToolCallAccumulator>,
+      onToken: TokenCallback): Promise<void> {
     let client = http.createHttp()
     this.client = client
     let decoder = util.TextDecoder.create('utf-8')
@@ -1147,9 +1219,6 @@ export class DeepSeekEngine {
     })
 
     let code = 0
-    let body = this.buildBody(messages, temperature, maxTokens, tools)
-    turn.timing.bodyChars = body.length
-    turn.timing.sentAt = Date.now()
     try {
       throwIfCancelled(this.operationCancellation)
       let header: Record<string, string> = {}
@@ -1176,30 +1245,12 @@ export class DeepSeekEngine {
       noteService(SERVICE_DEEPSEEK, false, httpFailure(code, this.rawBody))
       throw new Error(httpErrorMessage(code, this.rawBody))
     }
-    noteService(SERVICE_DEEPSEEK, true)
-
-    let toolCalls: ToolCallAccumulator[] = []
-    pending.forEach((tc: ToolCallAccumulator) => { toolCalls.push(tc) })
-    turn.toolCalls = toolCalls
-    turn.timing.endAt = Date.now()
-    turn.timing.finishReason = turn.finishReason
-    turn.timing.toolCalls = toolCalls.length
-    logTurn(src, round, turn.timing)
-    let calls: Object[] = []
-    for (let tc of toolCalls) {
-      let c: Record<string, Object> = {}
-      c['name'] = tc.name
-      c['arguments'] = tc.arguments
-      calls.push(c)
-    }
-    traceTurn(src, round, turn.timing, turn.reasoning, turn.content, calls, tools === TOOLS_AUTO)
-    return turn
   }
 
   private buildBody(messages: Record<string, Object>[], temperature: number,
-      maxTokens: number, tools: string): string {
+      maxTokens: number, tools: string, local: boolean = settings.useLocalModel()): string {
     let payload: Record<string, Object> = {}
-    payload['model'] = settings.getModel()
+    payload['model'] = local ? settings.getModel() : settings.getCloudModel()
     payload['messages'] = messages
     payload['stream'] = true
     // Without this the streamed response carries no token counts at all.
@@ -1209,7 +1260,7 @@ export class DeepSeekEngine {
     // `thinking` and `reasoning_effort` are DeepSeek-only request fields; a
     // plain OpenAI-compatible endpoint does not know them, so they are sent only
     // when the configured base URL is DeepSeek's (SettingsStore.isDeepSeek).
-    if (settings.isDeepSeek()) {
+    if (!local && settings.cloudIsDeepSeek()) {
       let thinking: Record<string, Object> = {}
       thinking['type'] = this.thinking ? 'enabled' : 'disabled'
       payload['thinking'] = thinking

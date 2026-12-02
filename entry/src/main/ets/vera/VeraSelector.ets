@@ -14,7 +14,7 @@ const JEV_ENDPOINT: string = 'https://api.typesafe.ai/v1/systemone'
 export async function askSelector(body: string, apiKey: string, cancellation?: OperationCancellation): Promise<string> {
   throwIfCancelled(cancellation)
   let backend = settings.useLocalSelector() ? 'local-experimental' : (settings.useJevProxy() ? 'llm' : 'typesafe')
-  let call = beginSelectorCall(backend, backend === 'llm' ? settings.getModel() :
+  let call = beginSelectorCall(backend, backend === 'llm' ? settings.getCloudModel() :
     (backend === 'typesafe' ? 'jev-latest' : localJev.identity()), body, cancellation)
   let started = Date.now()
   try {

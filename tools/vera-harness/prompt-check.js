@@ -162,6 +162,7 @@ run('Parser recovery: every syntax error in one compile, without cascades',()=>{
   const {OperationController,throwIfCancelled,cancellationError}=load(path.join(base,'OperationCancellation.ets'));
   settings.getApiKey=()=> 'host-test-key';settings.hasApiKey=()=>true;
   settings.getModel=()=> 'test-model';settings.getBaseUrl=()=> 'https://host-test.invalid';settings.isDeepSeek=()=>true;
+  settings.useLocalModel=()=>false;
   function assertUniform(sent=requests){
     assert(sent.length>0,'No generation request');
     for(const body of sent){
@@ -218,7 +219,7 @@ run('Parser recovery: every syntax error in one compile, without cascades',()=>{
     const controller=preview.statements.find(node=>ts.isClassDeclaration(node)&&node.name.text==='VeraPreviewController');
     assert(controller,'Preview controller class');
     const prefix=icons.slice(0,icons.indexOf('@Component')).replace(/^import .*$/gm,'').replace(/^export /gm,'')+'\n'+src.slice(0,src.indexOf('@Component')).replace(/^import .*$/gm,'');
-    const code=prefix+'\n'+controller.getText(preview).replace(/^export /,'')+'\nclass Controller { saveIcon = DEFAULT_APP_ICON; previewController = new VeraPreviewController(); '+['beginOperation','resetRunMetrics','startFresh','startNew','openWhole','setFullscreen','doServerGenerate','aboutToDisappear','hostContext','callModel','runAttempt','doRefine','traceEnd','closeRun','doGenerate','tryRoute','traceAgent','showAgent','settleQuestion','askPerson','startAttemptOne','tryStructuralEdit','confirmScreenRemovals','refineWithModel','refineByEdits','stopGeneration','originLabel','measuredTotal','addMetricUsage','metricWork','collectMetricSideCalls','beginMetricAttempt','recordMetricResult','markMetricsPartial','writeRunLog','countModelCall','finishMetrics','acceptRequest','copyMetrics','modelRequestHistory','prepareRequest','currentBase','ratePerMillion','modeLabel','hasResult','doSave','confirmName','cancelName','afterSave','close','commitSave','keepWidget','versionCount','isSaved'].map(n=>method(src,n)).join('\n')+' } module.exports=Controller;';
+    const code=prefix+'\n'+controller.getText(preview).replace(/^export /,'')+'\nclass Controller { saveIcon = DEFAULT_APP_ICON; previewController = new VeraPreviewController(); '+['beginOperation','resetRunMetrics','startFresh','startNew','openWhole','setFullscreen','doServerGenerate','aboutToDisappear','hostContext','callModel','runAttempt','doRefine','traceEnd','closeRun','doGenerate','tryRoute','traceAgent','showAgent','settleQuestion','askPerson','startAttemptOne','tryStructuralEdit','confirmScreenRemovals','screensKept','refineWithModel','refineByEdits','stopGeneration','originLabel','measuredTotal','noteMetricModel','addMetricUsage','metricWork','collectMetricSideCalls','beginMetricAttempt','recordMetricResult','markMetricsPartial','writeRunLog','countModelCall','finishMetrics','acceptRequest','copyMetrics','modelRequestHistory','prepareRequest','currentBase','ratePerMillion','modeLabel','hasResult','doSave','confirmName','cancelName','afterSave','close','commitSave','keepWidget','versionCount','isSaved'].map(n=>method(src,n)).join('\n')+' } module.exports=Controller;';
     const compiled=ts.transpileModule(code,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020},reportDiagnostics:true});
     assert.equal((compiled.diagnostics||[]).filter(d=>d.category===ts.DiagnosticCategory.Error).length,0,'Extracted generation controller syntax');
     const versions=[],projects=[],toasts=[],scrollEdges=[];
@@ -241,7 +242,8 @@ run('Parser recovery: every syntax error in one compile, without cascades',()=>{
       selectUiForPrompt:(...a)=>side.selectUi(...a),describeCatalogForPrompt:()=>'',UI_TOOL_NOTE:'',
       compositionFromJson:j=>j.length>0?{}:null,compositionToJson:()=>'EDITED-RECORD',editComposition:(...a)=>side.edit(...a),selectEdit:()=>null,editProgram:(...a)=>side.editProgram(...a),
       VersionMetrics:class{constructor(){Object.assign(this,{provider:'',model:'',elapsedMs:0,runs:0,attempts:0,inputTokens:-1,cacheHitTokens:-1,outputTokens:-1,estimatedUsd:-1,partial:false});}},
-      ...(({appRefinementNote,removedAppScreens,smokeRefinement,sourceScreenIds})=>({appRefinementNote,removedAppScreens,smokeRefinement,sourceScreenIds}))(load(path.join(base,'VeraAppRefine.ets'))),
+      ...(({appRefinementNote,refinementKept,removedAppScreens,smokeRefinement,sourceScreenIds})=>({appRefinementNote,refinementKept,removedAppScreens,smokeRefinement,sourceScreenIds}))(load(path.join(base,'VeraAppRefine.ets'))),
+      LOCAL_MODEL:{rewrites:false},rewriteProgram:async()=>{throw Error('No local rewrite expected')},
 
       engine:localEngine};
     const mod={exports:{}};new Function('module',...Object.keys(globals),compiled.outputText)(mod,...Object.values(globals));
@@ -675,6 +677,70 @@ run('Parser recovery: every syntax error in one compile, without cascades',()=>{
     assert.equal(next.selectorHttpRequests,1);assert.equal(next.estimatedUsd,-1,'unknown is not free');
     assert.equal(rec.selectorCalls.length,2,'next run does not rewrite prior record');
     return {allSelectorMs:rec.selectorMs,localCalls:2,httpRequests:0,doubleCounted:false,unknownCost:true};
+  });
+  // PR #70 review: a run that plans in the cloud and writes on the phone is priced, and named, per call.
+  await runAsync('Generate metrics price a cloud plan in a run written on the phone, and call the run mixed',async()=>{
+    reset();deep.deepseek.clearSideCalls();const c=page();
+    await patched([[settings,'useLocalModel',()=>true],[settings,'getModel',()=>'vera-v2-qwen3.5-0.8b-base'],
+      [settings,'getCloudModel',()=>'deepseek-flash'],[settings,'getBaseUrl',()=>'https://api.deepseek.com']],async()=>{
+      c.ratePerMillion=kind=>kind==='cache'?0.02:kind==='fresh'?0.15:0.6;
+      c.prepareRequest('Mixed run');c.runId++;
+      assert.equal(c.runMetrics.model,'vera-v2-qwen3.5-0.8b-base');assert.equal(c.runMetrics.partial,false,'the phone\'s own turns cost nothing, which is known');
+      const owner=c.activeOperation;
+      for(const [purpose,model,onPhone,input,cached,out] of [['Plan of needs','deepseek-flash',false,1000000,0,1000000],['Holes','vera-v2-qwen3.5-0.8b-base',true,5000,2000,300]]){
+        const call=Object.assign(new deep.SideCall(),{purpose,model,onPhone,inputTokens:input,cachedTokens:cached,outputTokens:out,ok:true});
+        deep.deepseek.sideCalls.push(call);deep.deepseek.sideCallOwners.set(call,owner);
+      }
+      c.recordMetricResult(c.runId,Object.assign(new llama.GenerateResult(),{inputTokens:4000,cacheHitTokens:1000,outputTokens:200}));
+      c.finishMetrics(c.runId);
+    });
+    const rec=runLogs.at(-1);
+    assert.equal(c.runMetrics.model,'Mixed');assert.equal(c.metricTotals.model,'Mixed');
+    assert.equal(c.runMetrics.partial,false,'every call has a known cost');
+    assert.ok(Math.abs(c.runMetrics.estimatedUsd-0.75)<1e-9,'only the cloud plan is paid for: '+c.runMetrics.estimatedUsd);
+    assert.ok(Math.abs(rec.estimatedUsd-0.75)<1e-9,'and so is the saved record: '+rec.estimatedUsd);
+    assert.equal(rec.inputTokens,1009000,'every token is still counted');
+    return {model:'Mixed',estimatedUsd:0.75,partial:false};
+  });
+  // PR #70 review: whatever wrote it, a change does not take a screen away unless the person allows it.
+  await runAsync('Generate refinement by edits keeps every screen unless the person allows its removal',async()=>{
+    const two=['import * as ui from "std/ui"','@jsonable class AppState { c_screen: string; count: number; }',
+      'function init(): AppState { return {c_screen: "home", count: 0}; }',
+      'function c_open_notes(state: AppState, value: number): AppState { return {c_screen: "notes", count: state.count}; }',
+      'function c_open_home(state: AppState, value: number): AppState { return {c_screen: "home", count: state.count}; }',
+      'function c_view_home(state: AppState): ui.View { return ui.Screen("home", [ui.Text("body", "Home"), ui.Button("primary", "Notes", "c_open_notes", 0, true)]); }',
+      'function c_view_notes(state: AppState): ui.View { return ui.Screen("notes", [ui.Text("body", "Notes"), ui.Button("secondary", "Back", "c_open_home", 0, true)]); }',
+      'function view(state: AppState): ui.View {','  let sections: ui.View[] = [];',
+      '  if (state.c_screen === "notes") { sections.push(c_view_notes(state)); } else { sections.push(c_view_home(state)); }',
+      '  return ui.AppTheme("clean", "", sections);','}'].join('\n');
+    const one=read('tools/vera-harness/examples/visual-counter.vera');
+    const out={};
+    for(const [choice,kept] of [[0,false],[1,true]]){
+      reset();const c=page();c.compiledSource=two;c.compiledVbc2=compiler.compileVeraSource(two).vbc2;c.prepareRequest('Rename the title');
+      let dialogs=0;
+      c.getUIContext=()=>({getHostContext:()=>({filesDir:'/fixture'}),animateTo:(o,u)=>u(),getPromptAction:()=>({showToast(){},async showDialog(){dialogs++;return {index:choice};}})});
+      await patched([[settings,'useLocalModel',()=>true],
+        [side,'editProgram',async()=>({source:one,vbc2:compiler.compileVeraSource(one).vbc2,edits:0,failed:'',cannot:''})]],
+        ()=>c.refineByEdits('Rename the title'));
+      assert.equal(dialogs,1,'the person is asked once');
+      if(kept){
+        assert.equal(c.compiledSource,one,'an allowed removal is kept');assert.match(c.status,/^Changed/);
+      }else{
+        assert.equal(c.compiledSource,two,'a refused removal leaves the program as it was');
+        assert.match(c.status,/^Not changed: .*(Missing planned screen|AppTheme)/);
+      }
+      out[kept?'allowed':'refused']=c.status.slice(0,60);
+    }
+    // A model that hands the program back as it was has not made the change: the next way is tried, and no "Changed".
+    {
+      reset();const c=page();c.compiledSource=one;c.compiledVbc2=compiler.compileVeraSource(one).vbc2;c.prepareRequest('Rename the title');
+      await patched([[settings,'useLocalModel',()=>true],
+        [side,'editProgram',async()=>({source:one,vbc2:compiler.compileVeraSource(one).vbc2,edits:1,failed:'',cannot:''})]],
+        ()=>c.refineByEdits('Rename the title'));
+      assert.match(c.status,/^Not changed: the program came back as it was/);
+      out.unchanged=c.status;
+    }
+    return out;
   });
   await runAsync('Generate refinement counts its selector call once',async()=>{
     const metrics=load(path.join(base,'SelectorMetrics.ets'));

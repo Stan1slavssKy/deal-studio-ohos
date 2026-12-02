@@ -11,10 +11,11 @@
 
 import { AgentHost, checkAgent, agentCancellation } from './AgentHost'
 import { repairProgram } from './AgentRepair'
-import { checkSurfaceProgram, checkWorldProgram, surfaceLanguage, worldLanguage, WORLD_COMPONENTS } from './AgentSurface'
+import { checkSurfaceProgram, checkWorldProgram, surfaceLanguage, worldLanguage, WORLD_COMPONENTS, sourceIn } from './AgentSurface'
 import { SCENE_GUIDE } from './AgentScene'
 import { applyRepair } from '../VeraRepair'
 import { compileVeraSource, CompileError } from '../VeraCompiler'
+import { collapseState, fillState, PASSTHROUGH_RULE } from '../LocalPassthrough'
 import { smokeRun } from '../VeraSmoke'
 import { playSurface } from '../VeraSurfacePlay'
 
@@ -36,6 +37,8 @@ export function isWholeGame(source: string): boolean {
   return source.indexOf('ui.Surface("fill"') >= 0
 }
 
+const WHOLE_STATE_RULE: string = 'A new field of AppState is added to the class, to init() and to every object literal that builds an AppState.'
+
 const CHANGE_RULES: string = 'Make the change asked for, and nothing else: keep every other behaviour, the look, and the ' +
   'names and types of the state fields that stay. Answer with edits, not the whole program. Write one block per change:\n' +
   '<<<<<<< SEARCH\n' +
@@ -44,7 +47,7 @@ const CHANGE_RULES: string = 'Make the change asked for, and nothing else: keep 
   'the lines that replace them\n' +
   '>>>>>>> REPLACE\n' +
   'Each SEARCH part must match exactly one place in the program: copy whole lines, with enough of them to be unique. ' +
-  'A new field of AppState is added to the class, to init() and to every object literal that builds an AppState. ' +
+  WHOLE_STATE_RULE + ' ' +
   'Write nothing outside the blocks. Only when most of the program has to change, answer with the whole program instead. ' +
   'If the change cannot be made on this phone at all -- it needs a live camera picture, the person\'s location, a sound or ' +
   'notification while the app is closed, data the phone does not give the app -- answer only <cannot>one short sentence for ' +
@@ -145,8 +148,11 @@ export async function editSurfaceProgram(source: string, change: string, prompt:
     (out.game ? surfaceLanguage(host.language, host.surfaceGuide) : host.language + SCENE_GUIDE + SCENE_IN_PROGRAM))
   let check: (source: string) => string = out.plain ? checkPlainProgram :
     (out.world ? checkWorldProgram : (out.game ? checkSurfaceProgram : checkSceneProgram))
-  let asked = 'The program:\n' + source + '\n\nIt was made for: ' + prompt + '\n\nThe change asked for now: ' + change +
-    '\n\n' + CHANGE_RULES
+  // The model on the phone edits a plain program's collapsed form (LocalPassthrough.ets); the rest are asked as they were.
+  let collapse = host.collapse && out.plain
+  let shown = collapse ? collapseState(source) : source
+  let asked = 'The program:\n' + shown + '\n\nIt was made for: ' + prompt + '\n\nThe change asked for now: ' + change +
+    '\n\n' + (collapse ? CHANGE_RULES.split(WHOLE_STATE_RULE).join(PASSTHROUGH_RULE) : CHANGE_RULES)
   for (let attempt = 0; attempt < 2 && out.source.length === 0; attempt++) {
     checkAgent(host)
     let think = attempt > 0
@@ -163,14 +169,14 @@ export async function editSurfaceProgram(source: string, change: string, prompt:
       out.failed = 'cannot: ' + out.cannot
       break
     }
-    let applied = applyRepair(source, reply)
+    let applied = applyRepair(shown, reply)
     if (applied.source.length === 0) { out.failed = 'the edits did not apply: ' + applied.error; continue }
-    let current = applied.source
+    let current = collapse ? fillState(applied.source) : applied.source
     let problem = check(current)
     if (problem.length > 0 && !host.cancelled()) {
       host.status('Playing it and fixing what broke...')
       checkAgent(host)
-      let repaired = await repairProgram(current, problem, prompt + '\n\nThe change: ' + change, system, host.askCode!, check, agentCancellation(host))
+      let repaired = await repairProgram(current, problem, prompt + '\n\nThe change: ' + change, system, host.askCode!, check, agentCancellation(host), collapse)
       checkAgent(host)
       out.rounds += repaired.rounds
       if (repaired.source.length > 0) {
@@ -185,6 +191,63 @@ export async function editSurfaceProgram(source: string, change: string, prompt:
     out.source = current
     out.vbc2 = compileVeraSource(current).vbc2
     out.edits = applied.edits
+    out.failed = ''
+  }
+  out.ms = Date.now() - started
+  return out
+}
+
+const REWRITE_RULES: string = 'Edits of this program could not make the change. Write the whole program again with the ' +
+  'change made, and nothing else changed: keep every other behaviour, the look, and the names and types of the state ' +
+  'fields that stay. Call only phone targets the program already calls or that are among the phone functions found. ' +
+  'Answer with the whole program and nothing before or after it.'
+
+/**
+ * A plain program written again whole with the change made, when neither its section nor edits of it made the change:
+ * the request the on-device model was trained on for that (vera-tuning's program-rewrite, captured from
+ * tools/vera-harness/agent-run.js's rewriteProgram, which this is). No tools: the phone functions for the change are
+ * looked up first and put in the request. Checked as an edit is (checkPlainProgram, then a repair by edits). The cloud
+ * keeps GeneratePage's own whole rewrite; this is for the model on the phone, whose context that one does not fit.
+ */
+export async function rewriteProgram(source: string, change: string, prompt: string, host: AgentHost): Promise<SurfaceEdit> {
+  checkAgent(host)
+  let out = new SurfaceEdit()
+  out.plain = true
+  let started = Date.now()
+  if (host.askCode === null || host.language.length === 0) {
+    out.failed = 'no model to write the program again with'
+    return out
+  }
+  let found = await host.lookup(change)
+  checkAgent(host)
+  let asked = 'The program:\n' + source + '\n\nIt was made for: ' + prompt + '\n\nThe change asked for now: ' + change +
+    (found.length > 0 ? '\n\nPhone functions found (the only targets the program may call besides those it calls):\n' + found : '') +
+    '\n\n' + REWRITE_RULES
+  for (let attempt = 0; attempt < 2 && out.source.length === 0; attempt++) {
+    checkAgent(host)
+    out.attempts = attempt + 1
+    host.status('Writing the program again with the change...')
+    let reply = await host.askCode!(host.language, asked, CHANGE_TOKENS, attempt > 0)
+    checkAgent(host)
+    if (reply === null || reply.trim().length === 0) { out.failed = 'no answer for the change'; continue }
+    let current = sourceIn(reply)
+    let problem = checkPlainProgram(current)
+    if (problem.length > 0 && !host.cancelled()) {
+      host.status('Fixing what broke...')
+      let repaired = await repairProgram(current, problem, prompt + '\n\nThe change: ' + change, host.language, host.askCode!,
+        checkPlainProgram, agentCancellation(host))
+      checkAgent(host)
+      out.rounds += repaired.rounds
+      if (repaired.source.length > 0) {
+        current = repaired.source
+        problem = ''
+      } else {
+        problem = repaired.failed
+      }
+    }
+    if (problem.length > 0) { out.failed = problem.split('\n')[0]; continue }
+    out.source = current
+    out.vbc2 = compileVeraSource(current).vbc2
     out.failed = ''
   }
   out.ms = Date.now() - started

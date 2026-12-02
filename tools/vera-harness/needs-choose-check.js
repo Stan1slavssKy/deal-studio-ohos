@@ -137,6 +137,7 @@ async function networkCancellationChecks() {
     [settings, 'getApiKey', () => 'test-cloud-key'],
     [settings, 'getBaseUrl', () => 'https://cloud.example.test/v1'],
     [settings, 'getModel', () => 'test-model'],
+    [settings, 'getCloudModel', () => 'test-model'],
     [settings, 'isDeepSeek', () => false]
   ], async () => {
     for (const mode of ['exa', 'http', 'proxy']) {
@@ -330,6 +331,7 @@ async function appHostOwnershipChecks() {
     [settings, 'hasExaKey', () => false],
     [settings, 'getBaseUrl', () => 'https://cloud.example.test/v1'],
     [settings, 'getModel', () => 'test-model'],
+    [settings, 'getCloudModel', () => 'test-model'],
     [settings, 'isDeepSeek', () => false],
     [globalThis, '__veraHttp', () => {
       let listener
