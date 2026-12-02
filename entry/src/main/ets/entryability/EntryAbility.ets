@@ -31,6 +31,7 @@ import { StageTrace, StateLifecycleDiag } from '../runtime/trace/StageTrace'
 import { InProcessHost } from '../runtime/InProcessHost'
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit'
 import { initLocalModel, localModelPresent, downloadLocalModel, releaseLocalModel } from '../vera/LocalModel'
+import { loadLocalModelConfig } from '../vera/LocalModelConfig'
 
 const DOMAIN = 0x0000
 
@@ -86,6 +87,7 @@ export default class EntryAbility extends UIAbility {
     // Before anything can be generated or compiled: the vocabulary a program is
     // allowed to use must not change underneath a program that is being written.
     loadCatalogFile(this.context.filesDir)
+    loadLocalModelConfig(this.context)
     initLocalModel(this.context.filesDir)
     startPowerKeyProbe()
     this.extractProjectId(want)

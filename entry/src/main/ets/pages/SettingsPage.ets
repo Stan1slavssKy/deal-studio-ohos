@@ -3,7 +3,8 @@ import { LlamaEngine } from '../vera/LlamaEngine'
 import { localJev } from '../vera/LocalJev'
 import { resetLogprobsProbe } from '../vera/JevProxy'
 import { modelSupportNote } from '../vera/VeraEmbeddings'
-import { localModelPresent, localModelStatus, downloadLocalModel, releaseLocalModel, localModelSize, LOCAL_MODEL } from '../vera/LocalModel'
+import { localModelPresent, localModelStatus, downloadLocalModel, releaseLocalModel, localModelSize } from '../vera/LocalModel'
+import { LOCAL_MODEL, localModelConfigError } from '../vera/LocalModelConfig'
 import { startUsbNet, stopUsbNet, readUsbNetStatus, usbNetIsOn } from '../vera/UsbNet'
 import { AppRouteParams } from '../vera/AppNavigation'
 import { app, TonalButton, QuietButton } from '../components/AppStyle'
@@ -116,6 +117,7 @@ export struct SettingsPage {
   }
 
   private localLine(): string {
+    if (LOCAL_MODEL.name.length === 0) { return 'No on-device model: ' + localModelConfigError() }
     let present = localModelPresent()
     if (!this.localOn) {
       return LOCAL_MODEL.label + ' in place of the cloud' + (present ? '' : ' · ' + localModelSize() + ' download')

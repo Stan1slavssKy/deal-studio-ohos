@@ -4,6 +4,9 @@
 // shown as text, requests run one at a time, and a cancelled one stops or never starts. No network, no model.
 'use strict'
 const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+const rawfile = name => fs.readFileSync(path.join(__dirname, '../../entry/src/main/resources/rawfile', name), 'utf8')
 
 const native = {
   replies: [],     // what the next requests answer: {text, finish?, error?}
@@ -14,7 +17,8 @@ const native = {
   stopped: 0,
   stopFlag: false,
   inits: 0,
-  llamaChatInit: async () => { native.inits++; return true },
+  initConfig: null,
+  llamaChatInit: async configJson => { native.inits++; native.initConfig = JSON.parse(configJson); return true },
   llamaChatStop: () => { native.stopped++; native.stopFlag = true },
   frees: 0,
   llamaChatFree: () => { native.frees++ },
@@ -53,8 +57,11 @@ globalThis.__veraModules = {
     return task
   }}},
   'libllama.so': {default: native},
-  // The model file is "there" and whole.
-  '@kit.CoreFileKit': {fileIo: {statSync: path => ({size: String(path).endsWith('-lora.gguf') ? 20468032 : 529296864}), mkdirSync() {}, unlinkSync() {}}},
+  // The model's files are "there" and whole, at the sizes local-model.json gives.
+  '@kit.CoreFileKit': {fileIo: {statSync: file => {
+    const m = modelConfig.LOCAL_MODEL, a = m.adapters.find(x => String(file).endsWith('/' + x.file))
+    return {size: a ? a.bytes : m.bytes}
+  }, mkdirSync() {}, unlinkSync() {}}},
   // The cloud's stream is decoded as the phone decodes it (the plan's request, below).
   '@kit.ArkTS': {util: {TextDecoder: {create: () => { const d = new TextDecoder(); return {decodeToString: (bytes, o) => d.decode(bytes, o)} }}}},
 }
@@ -62,6 +69,9 @@ globalThis.__veraModules = {
 const {loadVera} = require('./source-loader')
 const {settings} = loadVera('SettingsStore')
 const local = loadVera('LocalModel')
+// The model the phone uses is the one rawfile/local-model.json describes, read as EntryAbility reads it.
+const modelConfig = loadVera('LocalModelConfig')
+assert.equal(modelConfig.useLocalModelConfig(rawfile('local-model.json')), '', 'the bundled description is one the code takes')
 const {deepseek} = loadVera('DeepSeekEngine')
 const {OperationController} = loadVera('OperationCancellation')
 const ask = loadVera('VeraAsk')
@@ -268,7 +278,7 @@ const run = async () => {
   await assert.rejects(local.localChatBody({messages: [{role: 'user', content: 'big'}]}), /20000 tokens/)
   // Which adapter answers: a change of what exists, what failed, neither; and only one the release has.
   {
-    const {adapterFor, withAdapter, LOCAL_MODEL} = local
+    const {adapterFor} = local, {LOCAL_MODEL} = modelConfig
     const ask = user => [{role: 'system', content: 'You change a VERA-L program as the person asks.'}, {role: 'user', content: user}]
     const both = [{name: 'refine'}, {name: 'repair'}]
     const change = ask('The program:\nx\n\nThe change asked for now: Rename it'), broken = ask('The change: Rename it\n\nfailed validation:\n3:1 E2019 no\n\nRepair the failed source')
@@ -281,10 +291,10 @@ const run = async () => {
     native.replies.push({text: 'ok'})
     await local.localChatBody({messages: change})
     assert.equal(native.params[n].adapter, 'refine', 'the release the phone uses (VERA v2) has both: a change goes to refine')
-    assert.deepEqual(LOCAL_MODEL.adapters.map(x => [x.name, x.file]), [['refine', LOCAL_MODEL.name + '-refine-lora.gguf'], ['repair', LOCAL_MODEL.name + '-repair-lora.gguf']])
-    assert.ok(LOCAL_MODEL.adapters.every(x => x.url.startsWith('https://huggingface.co/egavrin/vera-v2-qwen3.5-0.8b-base/resolve/9ca127c')), 'pinned to one revision')
-    const r = withAdapter(Object.assign(Object.create(Object.getPrototypeOf(LOCAL_MODEL)), LOCAL_MODEL, {adapters: []}), 'refine', 10, 'ab')
-    assert.deepEqual(r.adapters.map(x => [x.name, x.bytes, x.file]), [['refine', 10, LOCAL_MODEL.name + '-refine-lora.gguf']])
+    assert.deepEqual(LOCAL_MODEL.adapters.map(x => [x.name, x.file]), [['refine', LOCAL_MODEL.name + '-refine.gguf'], ['repair', LOCAL_MODEL.name + '-repair.gguf']])
+    assert.equal(native.initConfig.n_ctx, LOCAL_MODEL.nCtx, 'loaded with the context local-model.json gives')
+    assert.ok(native.initConfig.model_path.endsWith('/models/' + LOCAL_MODEL.name + '.gguf'))
+    assert.ok(native.initConfig.refine_path.endsWith('/models/' + LOCAL_MODEL.name + '-refine.gguf'))
   }
   console.log('local-model: a change and a repair are sent to their adapters')
   // A <think> block written anyway is neither shown nor part of the answer, with calls or without.
@@ -352,8 +362,12 @@ const run = async () => {
     const lp = loadVera('LocalPrompt')
     const messages = [{role: 'system', content: lp.EDIT_SYSTEM}, {role: 'user', content: 'The program:\nx\n\nThe change asked for now: add a button to edit an entry'}]
     S.setRequestIndexText('{"version":"v","names":["ui.Button"],"requests":[["let me edit an entry",[0]]]}')
-    assert.equal(local.LOCAL_MODEL.requestsV2, true)
-    assert.equal(local.QWEN35_08B.requestsV2, false, 'epoch2 was trained on data v1')
+    assert.equal(modelConfig.LOCAL_MODEL.requestsV2, true)
+    assert.equal(modelConfig.LOCAL_MODEL.requestIndex, JSON.parse(rawfile('local-requests.json')).version,
+      'trained with the request index this build ships')
+    const v1 = JSON.parse(rawfile('local-model.json'))
+    delete v1.requestsV2; delete v1.requestIndex
+    assert.equal(modelConfig.parseLocalModelConfig(JSON.stringify(v1)).requestsV2, false, 'a model trained on data v1 says nothing')
     assert.equal(localRequest(messages, false)[1].content, messages[1].content)
     assert.ok(localRequest(messages, true)[1].content.includes('ui.Button('))
     S.setRequestIndex(null)
@@ -386,6 +400,46 @@ const run = async () => {
     fsStub.statSync = statSync
   }
   console.log('local-model: a stalled download is given up')
+
+  // The description: every value the code cannot use is refused whole, naming it, and the phone then has no model and says why.
+  {
+    const good = rawfile('local-model.json')
+    const m = modelConfig.parseLocalModelConfig(good)
+    assert.deepEqual([m.name, m.template, m.nCtx, m.rewrites, m.adapters.length], ['vera-v2-qwen3.5-0.8b-base', 'qwen3.5', 16384, false, 2])
+    const bad = (change, why) => {
+      const o = JSON.parse(good)
+      change(o)
+      assert.throws(() => modelConfig.parseLocalModelConfig(JSON.stringify(o)), why)
+    }
+    bad(o => { o.template = 'llama3' }, /template "llama3" is not one of qwen2.5, qwen3.5/)
+    bad(o => { o.files.style = o.files.refine }, /files has "style": the adapters are refine, repair/)
+    bad(o => { delete o.files.base }, /files.base is missing/)
+    bad(o => { o.files.base.url = 'http://example.com/m.gguf' }, /files.base.url must be https/)
+    bad(o => { o.files.refine.sha256 = 'AB' }, /files.refine.sha256 must be 64 lowercase hex digits/)
+    bad(o => { o.files.repair.bytes = 0 }, /files.repair.bytes must be a positive whole number/)
+    bad(o => { o.nctx = 8192 }, /unknown field "nctx"/)
+    bad(o => { delete o.nCtx }, /nCtx must be a positive whole number/)
+    bad(o => { o.name = '../model' }, /name may hold only/)
+    bad(o => { delete o.requestIndex }, /requestIndex must be a non-empty string/)
+    bad(o => { o.requestsV2 = false }, /requestIndex is for a model with requestsV2/)
+    bad(o => { o.rewrites = 'yes' }, /rewrites must be true or false/)
+    assert.throws(() => modelConfig.parseLocalModelConfig('{'), /not JSON/)
+    const adapterless = JSON.parse(good)
+    delete adapterless.files.refine; delete adapterless.files.repair
+    assert.deepEqual(modelConfig.parseLocalModelConfig(JSON.stringify(adapterless)).adapters, [], 'the model alone answers everything')
+
+    assert.match(modelConfig.useLocalModelConfig('{"name": "x"}'), /^local-model.json: /)
+    assert.equal(modelConfig.LOCAL_MODEL.name, '')
+    assert.equal(local.localModelPresent(), false)
+    assert.equal(settings.getModel(), '')
+    let said = ''
+    assert.equal(await local.downloadLocalModel({}, s => { said = s }), false)
+    assert.match(said, /^No on-device model: local-model.json: /)
+    assert.equal(modelConfig.useLocalModelConfig(good), '')
+    assert.equal(modelConfig.localModelConfigError(), '')
+    assert.equal(settings.getModel(), 'vera-v2-qwen3.5-0.8b-base')
+  }
+  console.log('local-model: the model is the one local-model.json describes, and only one the code can use')
   console.log('local-model: all cases pass')
 }
 run().catch(e => { console.error(e); process.exit(1) })

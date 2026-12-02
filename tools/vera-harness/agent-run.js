@@ -185,7 +185,14 @@ if (sharedPlanFile) loadVera('agent/AgentSurface').setSurfaceRouteEnabled(false)
 // One hole writer's call, recorded whole in log.asks in the order it was made, with the hole and fill events between them
 // (asks.jsonl): which reply was kept is read from those events afterwards (vera-tuning's export).
 const LOCAL_CONTEXT = 16384
-const requestsV2 = localUrl ? (localForm ? localForm === 'v2' : loadVera('LocalModel').LOCAL_MODEL.requestsV2) : false
+// The model's own description (rawfile/local-model.json), as the phone reads it.
+const localModelRequestsV2 = () => {
+  const config = loadVera('LocalModelConfig')
+  const error = config.useLocalModelConfig(fs.readFileSync(path.join(__dirname, '../../entry/src/main/resources/rawfile/local-model.json'), 'utf8'))
+  if (error) throw Error(error)
+  return config.LOCAL_MODEL.requestsV2
+}
+const requestsV2 = localUrl ? (localForm ? localForm === 'v2' : localModelRequestsV2()) : false
 if (localUrl) {
   loadVera('LocalPrompt').noteLocalLanguage(language)
   if (requestsV2) loadVera('LocalSignatures').setRequestIndexText(fs.readFileSync(path.join(__dirname, '../../entry/src/main/resources/rawfile/local-requests.json'), 'utf8'))

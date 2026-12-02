@@ -8,7 +8,7 @@ import { trace, traceLookup } from '../VeraTiming'
 import { OperationCancellation } from '../OperationCancellation'
 import { checkWidgetProgramOffMain } from './WidgetCheckTask'
 import { noteLocalLanguage } from '../LocalPrompt'
-import { LOCAL_MODEL } from '../LocalModel'
+import { LOCAL_MODEL } from '../LocalModelConfig'
 
 export function appAgentHost(status: (text: string) => void, preview: (vbc2: string) => void,
     cancelled: () => boolean = (): boolean => false, language: string = '', surfaceGuide: string = '',

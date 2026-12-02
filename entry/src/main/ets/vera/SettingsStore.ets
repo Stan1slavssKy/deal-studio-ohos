@@ -27,6 +27,7 @@
 
 import { fileIo as fs } from '@kit.CoreFileKit'
 import { localJev } from './LocalJev'
+import { LOCAL_MODEL } from './LocalModelConfig'
 
 export const DEFAULT_DEEPSEEK_BASE_URL: string = 'https://api.deepseek.com'
 export const DEFAULT_DEEPSEEK_MODEL: string = 'deepseek-flash'
@@ -83,12 +84,6 @@ export function writeText(path: string, content: string): void {
     }
   }
 }
-
-/**
- * The fine-tuned model that answers the cloud's requests on the phone when useLocalModel() is on (LocalModel.ets).
- * Its name stands in for the cloud model's wherever one is shown or recorded.
- */
-export const LOCAL_MODEL_NAME: string = 'vera-v2-qwen3.5-0.8b-base'  // LocalModel.LOCAL_MODEL.name
 
 /** How a new app is generated: a cloud model, vera-server, or the model on the phone. */
 export const MODE_DEEPSEEK: string = 'deepseek'
@@ -347,7 +342,8 @@ export class SettingsStore {
 
   getModel(): string {
     if (!this.loaded) { this.load() }
-    if (this.localModel === '1') { return LOCAL_MODEL_NAME }
+    // The model on the phone (rawfile/local-model.json): its name stands in for the cloud model's wherever one is shown or recorded.
+    if (this.localModel === '1') { return LOCAL_MODEL.name }
     return this.model.length > 0 ? this.model : DEFAULT_DEEPSEEK_MODEL
   }
 
