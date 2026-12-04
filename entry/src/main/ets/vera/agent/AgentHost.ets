@@ -103,6 +103,46 @@ export function agentCancellation(host: AgentHost): OperationCancellation {
   return new PredicateCancellation((): boolean => host.cancelled(), host.cancellation)
 }
 
+/** How much of a lookup's answer the writer is shown, in characters. */
+export const LOOKUP_CHARS: number = 8000
+
+/** The part of one answer that fits: its header and whole records; '' when none fits. `all` when nothing was left out. */
+class FittedAnswer {
+  text: string = ''
+  all: boolean = true
+}
+
+/** The records of one answer ({"results": [...]}) that fit in `room` characters with its header, whole, in order. */
+function fittedAnswer(header: string, answer: string, room: number): FittedAnswer {
+  let results = (JSON.parse(answer) as Record<string, Object>)['results'] as Object[]
+  let kept: string[] = []
+  let used = header.length + '{"results":[]}'.length
+  for (let r of results) {
+    let record = JSON.stringify(r)
+    let more = record.length + (kept.length > 0 ? 1 : 0)
+    if (used + more > room) { break }
+    kept.push(record)
+    used += more
+  }
+  let out = new FittedAnswer()
+  out.text = kept.length > 0 ? header + '{"results":[' + kept.join(',') + ']}' : ''
+  out.all = kept.length === results.length
+  return out
+}
+
+/**
+ * What host.lookup answers for a need: find_sdk_function's results, then find_intent_function's, in at most LOOKUP_CHARS
+ * characters, cut after the last record that fits whole. An answer of which no record is shown is left out, not shown empty:
+ * empty would say nothing was found.
+ */
+export function lookupText(sdk: string, intent: string): string {
+  let first = fittedAnswer('find_sdk_function:\n', sdk, LOOKUP_CHARS)
+  if (!first.all) { return first.text }  // the cut falls in the SDK's answer: nothing after it
+  let room = LOOKUP_CHARS - first.text.length - (first.text.length > 0 ? 1 : 0)
+  let second = fittedAnswer('find_intent_function:\n', intent, room)
+  return [first.text, second.text].filter((t: string): boolean => t.length > 0).join('\n')
+}
+
 export function checkAgent(host: AgentHost): void {
   throwIfCancelled(host.cancellation)
   if (host.cancelled()) { throw cancellationError() }

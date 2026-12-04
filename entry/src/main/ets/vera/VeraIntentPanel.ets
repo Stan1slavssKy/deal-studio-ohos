@@ -4,45 +4,25 @@
  * rebuilt here from the registry: the model never writes a target, a parameter name or a mode.
  */
 
-import { IntentEntry, findIntentFunction } from './VeraIntentIndex'
+import { IntentEntry } from './VeraIntentIndex'
 import { findIntentFunctionByEmbedding } from './VeraIntentEmbeddingCache'
+import { searchReady } from './VeraCapabilities'
 import { registryEntries } from './VeraIntentRegistry'
 import { celiaIntentIndexEntries } from './VeraCeliaIntentIndex'
 import { INTENT_CATALOG } from './VeraIntentCatalog'
 
-/** 16 candidates found 0.74 of the expected intents of docs/prompts/intent-coverage.md by token search, 24 found 0.80. */
+/** 24 candidates: measured by the old keyword search, where 16 found 0.74 of docs/prompts/intent-coverage.md's expected
+ * intents and 24 found 0.80. */
 export const CANDIDATE_LIMIT: number = 24
 const MAX_ROWS: number = 10
 const MAX_LABEL: number = 40
 const MAX_VALUE: number = 200
 const PANEL_KIND: string = 'intent_panel'
 
-/**
- * Up to `limit` intents for the whole request: embedding hits first when the phone has the vectors, then token hits,
- * without repeats. The embedding search is what finds "put it out" for CloseFlashlight; the token search alone is what
- * the host and a phone without the model have.
- */
+/** Up to `limit` intents for the whole request, by the embedding search find_intent_function uses, once it is ready. */
 export async function intentCandidates(prompt: string, limit: number = CANDIDATE_LIMIT): Promise<IntentEntry[]> {
-  let byToken = findIntentFunction(prompt, limit)
-  let byEmbedding: IntentEntry[] | null = null
-  try {
-    byEmbedding = await findIntentFunctionByEmbedding(prompt, limit)
-  } catch (_e) {
-    byEmbedding = null
-  }
-  let out: IntentEntry[] = []
-  let seen: Set<string> = new Set<string>()
-  let lists: IntentEntry[][] = byEmbedding === null ? [byToken] : [byEmbedding, byToken]
-  // Alternate the two lists so neither crowds the other out of the limit.
-  for (let i = 0; i < limit && out.length < limit; i++) {
-    for (let list of lists) {
-      if (i < list.length && out.length < limit && !seen.has(list[i].name)) {
-        seen.add(list[i].name)
-        out.push(list[i])
-      }
-    }
-  }
-  return out
+  await searchReady()
+  return findIntentFunctionByEmbedding(prompt, limit)
 }
 
 export class IntentRowsFill {

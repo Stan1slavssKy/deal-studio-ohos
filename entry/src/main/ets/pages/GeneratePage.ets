@@ -19,7 +19,7 @@ import { applyRepair, repairPrompt } from '../vera/VeraRepair'
 import { smokeRun } from '../vera/VeraSmoke'
 import { appRefinementNote, refinementKept, removedAppScreens, smokeRefinement, sourceScreenIds } from '../vera/VeraAppRefine'
 import { logMark, logStep, initTrace, trace, traceCompile } from '../vera/VeraTiming'
-import { deepseek, DEEPSEEK_GENERATION_MAX_TOKENS, SideCall } from '../vera/DeepSeekEngine'
+import { deepseek, DEEPSEEK_GENERATION_MAX_TOKENS, SideCall, GenerateProgress } from '../vera/DeepSeekEngine'
 import { OperationController, throwIfCancelled } from '../vera/OperationCancellation'
 import { VeraPreview, VeraPreviewController } from '../components/VeraPreview'
 import { settings, MODE_DEEPSEEK, MODE_SERVER, MODE_LOCAL } from '../vera/SettingsStore'
@@ -31,11 +31,9 @@ import { describeCatalogForPrompt } from '../vera/VeraUiCatalog'
 import { ensureUiEmbeddings } from '../vera/VeraUiIndex'
 import { setRequestIndexText } from '../vera/LocalSignatures'
 import { LOCAL_MODEL } from '../vera/LocalModelConfig'
-import { ensureCapabilities, prepareCapabilityEmbeddings } from '../vera/VeraCapabilities'
+import { ensureCapabilities, searchReady } from '../vera/VeraCapabilities'
 import { loadCatalogFile } from '../vera/VeraCatalogFile'
 import { modelSupportNote } from '../vera/VeraEmbeddings'
-import { ensureSdkEmbeddings } from '../vera/VeraSdkEmbeddingCache'
-import { ensureIntentEmbeddings } from '../vera/VeraIntentEmbeddingCache'
 import { RunLogRecord, appendRunLog } from '../vera/VeraRunLog'
 import { benchmarkRequested, runSearchBenchmark } from '../vera/VeraSearchBenchmark'
 import { sdkSearchRequested, runSdkSearchProbe } from '../vera/VeraSdkProbe'
@@ -1233,22 +1231,21 @@ export struct GeneratePage {
     }
   }
 
-  /** Preserve UI preparation and evaluation hooks after shared capability preparation. */
+  /** The component index and the development hooks, once the search is ready (its model is theirs too). */
   private async ensureEmbeddingsReady(): Promise<void> {
     let context = this.hostContext()
-    let filesDir = context.filesDir
-    await prepareCapabilityEmbeddings(context)
-    let sdkPromise = ensureSdkEmbeddings(filesDir, context.resourceManager)
-    let intentPromise = ensureIntentEmbeddings(filesDir, context.resourceManager)
-    let uiPromise = ensureUiEmbeddings(filesDir)
+    try {
+      await searchReady()
+    } catch (e) {
+      console.warn('VERA-CAPABILITIES ' + (e as Error).message)
+      return
+    }
+    let uiPromise = ensureUiEmbeddings(context.filesDir)
     if (benchmarkRequested()) {
-      await sdkPromise
-      await intentPromise
       await runSearchBenchmark()
     }
     let search = sdkSearchRequested()
     if (search !== null) {
-      await sdkPromise
       await runSdkSearchProbe(search)
     }
     if (uiEvalRequested()) {
@@ -1260,7 +1257,6 @@ export struct GeneratePage {
       await runUiAb(context.resourceManager)
     }
     if (sdkEvalRequested()) {
-      await sdkPromise
       await runSdkEval(context.resourceManager)
     }
   }
@@ -1661,7 +1657,19 @@ export struct GeneratePage {
       if (run !== this.runId || this.cancelRequested || operation.isCancelled()) { return new GenerateResult() }
       deepseek.setThinking(true)
       request.maxTokens = DEEPSEEK_GENERATION_MAX_TOKENS
-      return deepseek.generate(request, onToken, undefined, operation)
+      // A tool waiting for the search to be ready (its model downloads on the first start) says so in the status line,
+      // and gives the line back when it is done.
+      let shownBefore = ''
+      return deepseek.generate(request, onToken, (progress: GenerateProgress): void => {
+        if (run !== this.runId) { return }
+        if (progress.phase === 'search') {
+          if (shownBefore.length === 0) { shownBefore = this.status }
+          this.status = progress.waiting
+        } else if (shownBefore.length > 0) {
+          this.status = shownBefore
+          shownBefore = ''
+        }
+      }, operation)
     }
     let unsubscribe = operation.onCancel((): void => { engine.stop() })
     try {

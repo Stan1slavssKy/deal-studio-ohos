@@ -443,7 +443,9 @@ export async function chatReply(history: ChatTurn[], onText: (soFar: string) => 
       let callStartedAt = Date.now()
       let text = ''
       try {
-        text = await discoveryToolResult(name, currentRequest, 0, false, cancellation)
+        text = await discoveryToolResult(name, currentRequest, 0, cancellation, (waiting: string): void => {
+          onStatus(waiting.length > 0 ? waiting : 'Thinking...')
+        })
         throwIfCancelled(cancellation)
       } catch (_e) {
         throwIfCancelled(cancellation)
@@ -520,7 +522,9 @@ export async function chatReply(history: ChatTurn[], onText: (soFar: string) => 
         let result = ''
         let callStartedAt = Date.now()
         try {
-          result = await discoveryToolResult(call.name, need, round, false, cancellation)
+          result = await discoveryToolResult(call.name, need, round, cancellation, (waiting: string): void => {
+          onStatus(waiting.length > 0 ? waiting : 'Checking phone capabilities: ' + need)
+        })
           throwIfCancelled(cancellation)
         } catch (_e) {
           throwIfCancelled(cancellation)

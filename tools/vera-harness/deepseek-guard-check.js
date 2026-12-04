@@ -32,9 +32,8 @@ const {settings} = loadVera('SettingsStore')
 const {GenerateRequest} = loadVera('LlamaEngine')
 const {SEARCH_TOOL_NAME} = loadVera('VeraWebSearch')
 const {OperationController, PredicateCancellation, isCancelled, throwIfCancelled} = loadVera('OperationCancellation')
-const sdkIndex = loadSource(path.join(__dirname, 'src/VeraSdkIndex.ts'))
+const capabilities = loadVera('VeraCapabilities')
 const sdkEmbedding = loadVera('VeraSdkEmbeddingCache')
-const intentIndex = loadVera('VeraIntentIndex')
 const intentEmbedding = loadVera('VeraIntentEmbeddingCache')
 const {resetToolLog, toolCalls} = loadVera('ToolLog')
 
@@ -458,8 +457,7 @@ async function discoveryBoundaries() {
   let sdkAnswer = () => Promise.resolve([])
   let intentAnswer = () => Promise.resolve([])
   await patched([
-    [sdkIndex, 'findSdkFunctionFromCache', () => { calls.push('sdk keywords'); return [] }],
-    [intentIndex, 'findIntentFunction', () => { calls.push('intent keywords'); return [] }],
+    [capabilities, 'searchReady', async () => { calls.push('ready') }],
     [sdkEmbedding, 'findSdkFunctionByEmbedding', (...args) => { calls.push('sdk embedding'); return sdkAnswer(...args) }],
     [intentEmbedding, 'findIntentFunctionByEmbedding', (...args) => { calls.push('intent embedding'); return intentAnswer(...args) }]
   ], async () => {
@@ -468,40 +466,37 @@ async function discoveryBoundaries() {
       resetToolLog()
       const owner = new OperationController()
       owner.cancel()
-      await cancelled(observe(discoveryToolResult(name, 'need', 1, false, owner)), name + ' entry boundary')
+      await cancelled(observe(discoveryToolResult(name, 'need', 1, owner)), name + ' entry boundary')
       assert.deepEqual(calls, [])
       assert.deepEqual(toolCalls(), [])
     }
-    for (const [name, boundary, rejects] of [
-      ['find_sdk_function', 'embedding', false],
-      ['find_intent_function', 'embedding', false],
-      ['find_intent_function', 'curated SDK', false],
-      ['find_intent_function', 'curated SDK', true]
+    for (const [name, rejects] of [
+      ['find_sdk_function', false],
+      ['find_sdk_function', true],
+      ['find_intent_function', false],
+      ['find_intent_function', true]
     ]) {
       calls.length = 0
       resetToolLog()
       const pending = deferred(), entered = deferred(), owner = new OperationController()
-      sdkAnswer = () => { entered.resolve(); return pending.promise }
-      intentAnswer = () => {
-        if (boundary === 'curated SDK') return Promise.resolve([])
-        entered.resolve()
-        return pending.promise
-      }
-      const result = observe(discoveryToolResult(name, 'need', 1, false, owner))
-      await promptly(entered.promise, name + ' reaches ' + boundary)
+      sdkAnswer = intentAnswer = () => { entered.resolve(); return pending.promise }
+      const result = observe(discoveryToolResult(name, 'need', 1, owner))
+      await promptly(entered.promise, name + ' reaches the embedding search')
       owner.cancel()
       const before = toolCalls()
       if (rejects) pending.reject(Error('late embedding failure'))
-      else pending.resolve(null)
-      await cancelled(result, name + ' after ' + boundary)
+      else pending.resolve([])
+      await cancelled(result, name + ' after the embedding search')
       assert.deepEqual(toolCalls(), before, 'cancelled discovery emits no late tool log')
-      assert.deepEqual(calls, boundary === 'curated SDK' ? ['intent keywords', 'intent embedding', 'sdk embedding'] :
-        name === 'find_sdk_function' ? ['sdk keywords', 'sdk embedding'] : ['intent keywords', 'intent embedding'], 'no fallback or downstream lookup after cancellation')
+      // Each tool searches its own kind only: no second search, and no other kind's lookup riding along.
+      assert.deepEqual(calls, ['ready', name === 'find_sdk_function' ? 'sdk embedding' : 'intent embedding'])
     }
     sdkAnswer = () => Promise.resolve([])
     intentAnswer = () => Promise.resolve([])
     for (const name of ['find_sdk_function', 'find_intent_function']) {
-      assert.deepEqual(JSON.parse(await discoveryToolResult(name, 'need')).results, [], 'uncancelled discovery still returns results')
+      const body = JSON.parse(await discoveryToolResult(name, 'need'))
+      assert.deepEqual(body.results, [], 'uncancelled discovery still returns results')
+      assert.deepEqual(Object.keys(body), ['results'], name + ' answers its own results only')
     }
   })
 }
@@ -510,8 +505,7 @@ async function cancelledDiscoveryCannotResumeGeneration() {
   for (const name of ['find_sdk_function', 'find_intent_function']) {
     const pending = deferred(), entered = deferred()
     await patched([
-      [sdkIndex, 'findSdkFunctionFromCache', () => []],
-      [intentIndex, 'findIntentFunction', () => []],
+      [capabilities, 'searchReady', async () => {}],
       [sdkEmbedding, 'findSdkFunctionByEmbedding', () => { entered.resolve(); return pending.promise }],
       [intentEmbedding, 'findIntentFunctionByEmbedding', () => { entered.resolve(); return pending.promise }]
     ], async () => {
@@ -527,7 +521,7 @@ async function cancelledDiscoveryCannotResumeGeneration() {
         assert.equal(engine.isGenerating(), false)
         const snapshot = progress.slice()
         resetToolLog()
-        pending.resolve(null)
+        pending.resolve([])
         await new Promise(resolve => setImmediate(resolve))
         assert.equal(clients.length, 1, 'late discovery cannot send another model round')
         assert.deepEqual(progress, snapshot, 'late discovery cannot publish progress')
