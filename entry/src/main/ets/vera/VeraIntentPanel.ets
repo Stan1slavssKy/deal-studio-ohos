@@ -6,7 +6,8 @@
 
 import { IntentEntry } from './VeraIntentIndex'
 import { findIntentFunctionByEmbedding } from './VeraIntentEmbeddingCache'
-import { searchReady } from './VeraCapabilities'
+import { searchReady, SearchStatusListener } from './VeraCapabilities'
+import { OperationCancellation, throwIfCancelled } from './OperationCancellation'
 import { registryEntries } from './VeraIntentRegistry'
 import { celiaIntentIndexEntries } from './VeraCeliaIntentIndex'
 import { INTENT_CATALOG } from './VeraIntentCatalog'
@@ -19,9 +20,13 @@ const MAX_LABEL: number = 40
 const MAX_VALUE: number = 200
 const PANEL_KIND: string = 'intent_panel'
 
-/** Up to `limit` intents for the whole request, by the embedding search find_intent_function uses, once it is ready. */
-export async function intentCandidates(prompt: string, limit: number = CANDIDATE_LIMIT): Promise<IntentEntry[]> {
-  await searchReady()
+/**
+ * Up to `limit` intents for the whole request, by the embedding search find_intent_function uses, once it is ready;
+ * `onStatus` hears what that waits for (the model's download on the first start), and `cancellation` stops the wait.
+ */
+export async function intentCandidates(prompt: string, limit: number = CANDIDATE_LIMIT,
+    cancellation?: OperationCancellation, onStatus?: SearchStatusListener): Promise<IntentEntry[]> {
+  await searchReady(onStatus, cancellation)
   return findIntentFunctionByEmbedding(prompt, limit)
 }
 
@@ -115,10 +120,12 @@ const SYSTEM: string = 'You choose phone actions for a screen of buttons. Each b
   'An empty list is right when no action fits.'
 
 /**
- * The rows of every intent_panel in `kinds`. Never throws: an answer that cannot be used leaves a panel without rows,
- * and its default body shows an empty state.
+ * The rows of every intent_panel in `kinds`. Throws only when cancelled: an answer that cannot be used, or a search that
+ * cannot answer, leaves a panel without rows, and its default body shows an empty state. `onStatus` hears what the
+ * search waits for.
  */
-export async function fillIntentRows(prompt: string, kinds: string[], ask: (system: string, user: string) => Promise<string | null>): Promise<IntentRowsFill> {
+export async function fillIntentRows(prompt: string, kinds: string[], ask: (system: string, user: string) => Promise<string | null>,
+    cancellation?: OperationCancellation, onStatus?: SearchStatusListener): Promise<IntentRowsFill> {
   let bodies: Map<string, string> = new Map<string, string>()
   let slots: number[] = []
   for (let i = 0; i < kinds.length; i++) { if (kinds[i] === PANEL_KIND) { slots.push(i + 1) } }
@@ -126,7 +133,7 @@ export async function fillIntentRows(prompt: string, kinds: string[], ask: (syst
   try {
     let candidates: IntentEntry[] = []
     let shapes: CallShape[] = []
-    for (let e of await intentCandidates(prompt)) {
+    for (let e of await intentCandidates(prompt, CANDIDATE_LIMIT, cancellation, onStatus)) {
       let shape = callShape(e)
       if (shape !== null) { candidates.push(e); shapes.push(shape) }
     }
@@ -137,6 +144,7 @@ export async function fillIntentRows(prompt: string, kinds: string[], ask: (syst
     for (let slot of slots) { panels.push('section' + slot.toString()) }
     let user = 'Request: ' + prompt + '\nPanels: ' + panels.join(', ') + '\nActions on this phone:\n' + lines.join('\n')
     let raw = await ask(SYSTEM, user)
+    throwIfCancelled(cancellation)
     if (raw === null) { return new IntentRowsFill(bodies, 'intents=none(no answer)', 0) }
     let parsed = JSON.parse(raw) as Record<string, Object>
     let total = 0
@@ -187,6 +195,7 @@ export async function fillIntentRows(prompt: string, kinds: string[], ask: (syst
     if (total === 0) { return new IntentRowsFill(bodies, 'intents=none(no usable row)', 0) }
     return new IntentRowsFill(bodies, 'intents=' + total.toString() + '/' + candidates.length.toString(), total)
   } catch (e) {
+    throwIfCancelled(cancellation)
     return new IntentRowsFill(new Map<string, string>(), 'intents=none(' + (e as Error).message + ')', 0)
   }
 }

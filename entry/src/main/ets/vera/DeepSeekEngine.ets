@@ -51,7 +51,7 @@ import { describeComponents, optionalComponents } from './VeraUiCatalog'
 import { TurnTiming, logTurn, logStep, trace, traceTurn } from './VeraTiming'
 import { searchToolSchema, webSearch, SEARCH_TOOL_NAME, SEARCH_CHARS } from './VeraWebSearch'
 import { OperationCancellation, OperationController, isCancelled, throwIfCancelled, cancellationError } from './OperationCancellation'
-import { noteService, httpFailure, SERVICE_DEEPSEEK } from './ServiceHealth'
+import { noteService, httpFailure, SERVICE_DEEPSEEK, SERVICE_SEARCH } from './ServiceHealth'
 import { noteTool } from './ToolLog'
 import { localChatStream } from './LocalModel'
 
@@ -67,6 +67,8 @@ const SDK_SEARCH_LIMIT = 16
 const INTENT_TOOL_NAME = 'find_intent_function'
 // 16, as the agent's lookups gave before (8 by embedding, then up to 8 more by keyword): the embeddings alone, as deep.
 const INTENT_SEARCH_LIMIT = 16
+// 8 for the on-device model, as before: its context is small, and 16 intents with their call hints are twice the text.
+const LOCAL_INTENT_SEARCH_LIMIT = 8
 const UI_TOOL_NAME = 'find_ui_component'
 const UI_SEARCH_LIMIT = 3
 /**
@@ -238,7 +240,7 @@ export function toolSchemas(withUiTool: boolean, withSearchTool: boolean = false
 
   let intentFn: Record<string, Object> = {}
   intentFn['name'] = INTENT_TOOL_NAME
-  intentFn['description'] = "Find actions in other apps as sdk.call candidates. Catalog results have specification or device evidence. Raw results come from an unverified device registry. Prefer a suitable catalog result. Copy discovered targets, parameter names, modes, and enum values exactly. Adapt data values to the request where the signature permits. Acceptance does not prove the device completed the action. Show returned results and refusals. Returns intents only; the phone's own platform functions are found by find_sdk_function."
+  intentFn['description'] = "Find actions in other apps as sdk.call candidates. Catalog results have specification or device evidence. Raw results come from an unverified device registry. Prefer a suitable catalog result. Copy discovered targets, parameter names, modes, and enum values exactly. Adapt data values to the request where the signature permits. Acceptance does not prove the device completed the action. Show returned results and refusals. Returns intents only; the phone's own platform functions are found by find_sdk_function. If no result here does the action itself (one that only opens an app is not it), call find_sdk_function before settling for a different action."
   intentFn['parameters'] = needParameter('Plain-language description of what another app needs to do, e.g. "start navigation to a place" or "send a text message".')
   let intentTool: Record<string, Object> = {}
   intentTool['type'] = 'function'
@@ -355,17 +357,24 @@ export function traceTool(src: string, round: number, name: string, need: string
 /**
  * One search of the phone's functions, as the tool result the model reads: find_intent_function answers intents, and
  * find_sdk_function SDK functions with a runtime adapter, each by embeddings alone. Waits until the search is ready (the
- * first start downloads its model); `onWait` hears what it waits for.
+ * first start downloads its model); `onWait` hears what it waits for. Throws only cancellationError(): a search that
+ * cannot answer says why in its result (searchUnavailable, or `unavailable` when the caller words it itself), and the
+ * Metrics tab shows it as failed, with the reason.
  */
 export async function discoveryToolResult(name: string, need: string, round: number = 0,
-    cancellation?: OperationCancellation, onWait?: SearchStatusListener): Promise<string> {
+    cancellation?: OperationCancellation, onWait?: SearchStatusListener, unavailable?: string): Promise<string> {
   throwIfCancelled(cancellation)
   if (name !== INTENT_TOOL_NAME && name !== SDK_TOOL_NAME) {
     noteTool(name, need, 0, false, 'unknown tool')
     return 'Unknown discovery tool.'
   }
   let waitStartedAt = Date.now()
-  await searchReady(onWait, cancellation)
+  try {
+    await searchReady(onWait, cancellation)
+  } catch (e) {
+    throwIfCancelled(cancellation)
+    return searchUnavailable(name, need, Date.now() - waitStartedAt, round, (e as Error).message, unavailable)
+  }
   let waitMs = Date.now() - waitStartedAt
   let startedAt = Date.now()
   let top = ''
@@ -373,7 +382,8 @@ export async function discoveryToolResult(name: string, need: string, round: num
   let text = ''
   try {
     if (name === INTENT_TOOL_NAME) {
-      let results = await findIntentFunctionByEmbedding(need, INTENT_SEARCH_LIMIT)
+      let limit = settings.useLocalModel() ? LOCAL_INTENT_SEARCH_LIMIT : INTENT_SEARCH_LIMIT
+      let results = await findIntentFunctionByEmbedding(need, limit)
       found = results.length
       top = results.length > 0 ? results[0].kind + ':' + results[0].name : ''
       text = intentResultsJson(results)
@@ -385,14 +395,32 @@ export async function discoveryToolResult(name: string, need: string, round: num
     }
   } catch (e) {
     throwIfCancelled(cancellation)  // a search that fails after the caller gave up is the caller's cancellation
-    throw e as Error
+    return searchUnavailable(name, need, Date.now() - waitStartedAt, round, (e as Error).message, unavailable)
   }
   throwIfCancelled(cancellation)
+  noteService(SERVICE_SEARCH, true)
   let ms = Date.now() - startedAt
   console.info('VERA-DISCOVERY tool=' + name + ' round=' + round.toString() + ' need="' + need + '" found=' +
     found.toString() + ' top=' + top + ' ms=' + ms.toString() + ' waitMs=' + waitMs.toString())
   noteTool(name, need, ms, true, 'found ' + found.toString() + (waitMs > 1000 ? ' (waited ' + waitMs.toString() + ' ms for the search to be ready)' : ''))
   return text
+}
+
+/**
+ * The result of a search that cannot answer (the model did not download or load, an index was not read, the query
+ * could not be embedded): the model is told why and goes on, and the Metrics tab shows the call and the service as
+ * failed, with the reason.
+ */
+function searchUnavailable(name: string, need: string, ms: number, round: number, reason: string,
+    unavailable?: string): string {
+  console.warn('VERA-DISCOVERY tool=' + name + ' round=' + round.toString() + ' need="' + need + '" unavailable: ' + reason)
+  noteTool(name, need, ms, false, 'unavailable: ' + reason)
+  noteService(SERVICE_SEARCH, false, reason)
+  if (unavailable !== undefined) { return unavailable }
+  let body: Record<string, Object> = {}
+  body['error'] = 'The phone\'s functions cannot be searched right now (' + reason + '). Nothing was found, which does ' +
+    'not mean the phone cannot do it. Do not invent a target.'
+  return JSON.stringify(body)
 }
 
 function httpErrorMessage(code: number, body: string): string {

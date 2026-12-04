@@ -88,7 +88,12 @@ let loading: Promise<number> | null = null
 /** Reads the bundled index once and remembers it -- parsing ~680 entries is
  * worth doing before, not during, a generation. */
 export function loadCeliaIntentIndex(mgr: resourceManager.ResourceManager): Promise<number> {
-  if (loading === null) { loading = loadCeliaIntentIndexRead(mgr) }
+  if (loading === null) {
+    // A read that failed is not kept: the next search reads again.
+    let attempt = loadCeliaIntentIndexRead(mgr)
+    loading = attempt
+    attempt.catch((_e: Error): void => { if (loading === attempt) { loading = null } })
+  }
   return loading!
 }
 

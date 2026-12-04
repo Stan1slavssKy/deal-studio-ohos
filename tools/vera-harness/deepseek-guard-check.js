@@ -36,6 +36,7 @@ const capabilities = loadVera('VeraCapabilities')
 const sdkEmbedding = loadVera('VeraSdkEmbeddingCache')
 const intentEmbedding = loadVera('VeraIntentEmbeddingCache')
 const {resetToolLog, toolCalls} = loadVera('ToolLog')
+const {resetServiceHealth, serviceNotes, SERVICE_SEARCH} = loadVera('ServiceHealth')
 
 function deferred() {
   let resolve, reject
@@ -501,6 +502,72 @@ async function discoveryBoundaries() {
   })
 }
 
+// A search that cannot answer tells the model why instead of taking the generation down, and the Metrics tab shows it.
+async function discoveryUnavailable() {
+  const reasons = [
+    ['the search model did not download, code 13', {ready: async () => { throw Error('the search model did not download, code 13') }}],
+    ['the search model could not embed the query', {search: async () => { throw Error('the search model could not embed the query') }}]
+  ]
+  for (const [reason, fail] of reasons) {
+    await patched([
+      [capabilities, 'searchReady', fail.ready || (async () => {})],
+      [sdkEmbedding, 'findSdkFunctionByEmbedding', fail.search || (async () => [])],
+      [intentEmbedding, 'findIntentFunctionByEmbedding', fail.search || (async () => [])]
+    ], async () => {
+      for (const name of ['find_sdk_function', 'find_intent_function']) {
+        resetToolLog()
+        resetServiceHealth()
+        const body = JSON.parse(await discoveryToolResult(name, 'need', 2))
+        assert.ok(body.error.includes(reason), name + ': the model is told why: ' + body.error)
+        assert.equal(body.results, undefined)
+        const [call] = toolCalls()
+        assert.equal(call.ok, false)
+        assert.ok(call.note.includes(reason), 'the tool call says why: ' + call.note)
+        const [note] = serviceNotes()
+        assert.equal(note.service, SERVICE_SEARCH)
+        assert.equal(note.failed, 1)
+        assert.equal(note.lastError, reason)
+      }
+      // Cancelled while it fails: still the cancellation, not an answer.
+      const owner = new OperationController()
+      const failing = fail.ready ? [capabilities, 'searchReady', async () => { owner.cancel(); throw Error(reason) }]
+        : [sdkEmbedding, 'findSdkFunctionByEmbedding', async () => { owner.cancel(); throw Error(reason) }]
+      await patched([failing], async () => {
+        await cancelled(observe(discoveryToolResult('find_sdk_function', 'need', 1, owner)), 'cancelled failing search')
+      })
+    })
+  }
+  // A search that answers counts as answered.
+  await patched([
+    [capabilities, 'searchReady', async () => {}],
+    [intentEmbedding, 'findIntentFunctionByEmbedding', async () => []]
+  ], async () => {
+    resetServiceHealth()
+    await discoveryToolResult('find_intent_function', 'need')
+    assert.equal(serviceNotes()[0].answered, 1)
+  })
+}
+
+// find_intent_function gives the cloud model 16 intents and the on-device model 8: its context is small.
+async function intentLimitPerModel() {
+  const limits = []
+  const local = settings.useLocalModel
+  await patched([
+    [capabilities, 'searchReady', async () => {}],
+    [intentEmbedding, 'findIntentFunctionByEmbedding', async (_need, limit) => { limits.push(limit); return [] }]
+  ], async () => {
+    try {
+      settings.useLocalModel = () => false
+      await discoveryToolResult('find_intent_function', 'need')
+      settings.useLocalModel = () => true
+      await discoveryToolResult('find_intent_function', 'need')
+    } finally {
+      settings.useLocalModel = local
+    }
+  })
+  assert.deepEqual(limits, [16, 8])
+}
+
 async function cancelledDiscoveryCannotResumeGeneration() {
   for (const name of ['find_sdk_function', 'find_intent_function']) {
     const pending = deferred(), entered = deferred()
@@ -536,7 +603,8 @@ async function cancelledDiscoveryCannotResumeGeneration() {
 ;(async () => {
   const tests = [cancellationContract, searchBudget, overlappingGenerations, sideCallsOverlap,
     cancellationDestroysTransport, oldCancellationCannotStopNew, scopedStop, cancellationBeforeStart,
-    cancellationInsideCallbacks, staleSideCalls, discoveryBoundaries, cancelledDiscoveryCannotResumeGeneration]
+    cancellationInsideCallbacks, staleSideCalls, discoveryBoundaries, discoveryUnavailable, intentLimitPerModel,
+    cancelledDiscoveryCannotResumeGeneration]
   let failures = 0
   await patched([[settings, 'getApiKey', () => 'sk-test'], [settings, 'hasApiKey', () => true], [settings, 'hasExaKey', () => true]], async () => {
     for (const test of tests) {

@@ -129,7 +129,12 @@ let loading: Promise<number> | null = null
  * failure is reported, not read as a phone without intents.
  */
 export function loadRegistry(): Promise<number> {
-  if (loading === null) { loading = loadRegistryRead() }
+  if (loading === null) {
+    // A read that failed is not kept: the next search reads again.
+    let attempt = loadRegistryRead()
+    loading = attempt
+    attempt.catch((_e: Error): void => { if (loading === attempt) { loading = null } })
+  }
   return loading!
 }
 

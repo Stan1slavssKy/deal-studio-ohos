@@ -31,7 +31,7 @@ import { describeCatalogForPrompt } from '../vera/VeraUiCatalog'
 import { ensureUiEmbeddings } from '../vera/VeraUiIndex'
 import { setRequestIndexText } from '../vera/LocalSignatures'
 import { LOCAL_MODEL } from '../vera/LocalModelConfig'
-import { ensureCapabilities, searchReady } from '../vera/VeraCapabilities'
+import { ensureCapabilities, searchReady, searchSucceeded } from '../vera/VeraCapabilities'
 import { loadCatalogFile } from '../vera/VeraCatalogFile'
 import { modelSupportNote } from '../vera/VeraEmbeddings'
 import { RunLogRecord, appendRunLog } from '../vera/VeraRunLog'
@@ -1231,15 +1231,20 @@ export struct GeneratePage {
     }
   }
 
-  /** The component index and the development hooks, once the search is ready (its model is theirs too). */
+  /**
+   * The component index and the development hooks, once the search is ready (its model is theirs too). A preparation that
+   * failed is tried again by the next search (VeraCapabilities.begin); this then waits for the one that works, so the
+   * component index is built whenever the model comes.
+   */
   private async ensureEmbeddingsReady(): Promise<void> {
     let context = this.hostContext()
     try {
       await searchReady()
     } catch (e) {
       console.warn('VERA-CAPABILITIES ' + (e as Error).message)
-      return
+      await searchSucceeded()
     }
+    if (this.disposed) { return }
     let uiPromise = ensureUiEmbeddings(context.filesDir)
     if (benchmarkRequested()) {
       await runSearchBenchmark()
@@ -1659,15 +1664,19 @@ export struct GeneratePage {
       request.maxTokens = DEEPSEEK_GENERATION_MAX_TOKENS
       // A tool waiting for the search to be ready (its model downloads on the first start) says so in the status line,
       // and gives the line back when it is done.
+      let saved = false
       let shownBefore = ''
+      let shownWaiting = ''
       return deepseek.generate(request, onToken, (progress: GenerateProgress): void => {
         if (run !== this.runId) { return }
         if (progress.phase === 'search') {
-          if (shownBefore.length === 0) { shownBefore = this.status }
+          if (!saved) { saved = true; shownBefore = this.status }
           this.status = progress.waiting
-        } else if (shownBefore.length > 0) {
-          this.status = shownBefore
-          shownBefore = ''
+          shownWaiting = progress.waiting
+        } else if (saved) {
+          // Given back only if nothing else wrote the line meanwhile.
+          if (this.status === shownWaiting) { this.status = shownBefore }
+          saved = false
         }
       }, operation)
     }

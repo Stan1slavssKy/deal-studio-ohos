@@ -87,7 +87,12 @@ export function isValidSdkTarget(target: string): boolean {
  * 16,511 entries is worth doing before, not during, a generation.
  */
 export function loadSdkIndex(mgr: resourceManager.ResourceManager): Promise<number> {
-  if (loading === null) { loading = loadSdkIndexRead(mgr) }
+  if (loading === null) {
+    // A read that failed is not kept: the next search reads again.
+    let attempt = loadSdkIndexRead(mgr)
+    loading = attempt
+    attempt.catch((_e: Error): void => { if (loading === attempt) { loading = null } })
+  }
   return loading!
 }
 

@@ -6,8 +6,8 @@
  * keep alive" shape VeraIntentRegistry.loadRegistry() and VeraSdkIndex
  * .loadSdkIndex() already use.
  *
- * Model: EmbeddingGemma-300M, Q4_K_M GGUF (~236MB), downloaded once straight
- * from Hugging Face to {filesDir}/models/ (VeraCapabilities.ets) -- no
+ * Model: EmbeddingGemma-300M, Q4_K_M GGUF (~236MB), downloaded once from
+ * Hugging Face, at a pinned revision, to {filesDir}/models/ (VeraCapabilities.ets) -- no
  * vera-server dependency, unlike the generation model
  * (LlamaEngine.defaultModelPath), because this one is small and public
  * enough to fetch directly over the INTERNET permission the app already has.
@@ -40,20 +40,28 @@ export const MODEL_FILE = 'embeddinggemma-300m-q4_k_m.gguf'
 
 /** Where VeraCapabilities.ets's downloader fetches the model from -- small and
  * public, unlike the generation model, so no vera-server hop is needed. */
-export const EMBED_MODEL_URL =
-  'https://huggingface.co/second-state/embeddinggemma-300m-GGUF/resolve/main/embeddinggemma-300m-Q4_K_M.gguf'
+export const EMBED_MODEL_URL = 'https://huggingface.co/second-state/embeddinggemma-300m-GGUF/resolve/' +
+  'e22086a58b257f2dd537979bc44822d7f97a0fdb/embeddinggemma-300m-Q4_K_M.gguf'
+
+/** The size of the file at EMBED_MODEL_URL's pinned revision: a file of any other size is cut off, not the model. */
+export const EMBED_MODEL_BYTES: number = 236337120
 
 export function embedModelPath(filesDir: string): string {
   return filesDir + '/models/' + MODEL_FILE
 }
 
-export function embedModelExists(filesDir: string): boolean {
+/** The size of the file at `path`, -1 when there is none. */
+export function fileBytes(path: string): number {
   try {
-    let stat = fs.statSync(embedModelPath(filesDir))
-    return stat.size > 0
+    return fs.statSync(path).size
   } catch (_e) {
-    return false
+    return -1
   }
+}
+
+/** True when the model is there whole. A download cut off by an earlier version, which wrote straight to this path, is not. */
+export function embedModelExists(filesDir: string): boolean {
+  return fileBytes(embedModelPath(filesDir)) === EMBED_MODEL_BYTES
 }
 
 let loaded = false
@@ -96,9 +104,14 @@ export function modelSupportNote(): string {
   return 'This build has no llama.cpp: the phone\'s functions cannot be searched (see entry/src/main/cpp/CMakeLists.txt).'
 }
 
-/** Starts the one-time native load; safe to call more than once -- later calls reuse the first attempt. */
+/** Starts the native load; safe to call more than once -- later calls reuse a load that worked or is running, and try
+ * again after one that did not. */
 export function loadEmbeddingModel(filesDir: string): Promise<boolean> {
-  if (loading === null) { loading = doLoad(filesDir) }
+  if (loading === null) {
+    let attempt = doLoad(filesDir)
+    loading = attempt
+    attempt.then((ok: boolean): void => { if (!ok && loading === attempt) { loading = null } })
+  }
   return loading!
 }
 

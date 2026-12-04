@@ -81,12 +81,18 @@ let summaries: Map<string, string> = new Map<string, string>()
 let loading: Promise<number> | null = null
 
 export function loadIntentSummaries(mgr: resourceManager.ResourceManager): Promise<number> {
-  if (loading === null) { loading = loadIntentSummariesRead(mgr) }
+  if (loading === null) {
+    // A read that failed is not kept: the next search reads again.
+    let attempt = loadIntentSummariesRead(mgr)
+    loading = attempt
+    attempt.catch((_e: Error): void => { if (loading === attempt) { loading = null } })
+  }
   return loading!
 }
 
 async function loadIntentSummariesRead(mgr: resourceManager.ResourceManager): Promise<number> {
   let obj = JSON.parse(await loadRawfileText(mgr, 'intent-summaries.json')) as Record<string, string>
+  summaries.clear()
   for (let key of Object.keys(obj)) { summaries.set(key, obj[key]) }
   hilog.info(DOMAIN, 'VERA', 'VERA-INTENT-SUMMARIES loaded ' + summaries.size.toString())
   return summaries.size
