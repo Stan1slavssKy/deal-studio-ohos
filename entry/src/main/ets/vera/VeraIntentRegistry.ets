@@ -18,11 +18,13 @@
  *
  * Reading it needs ohos.permission.GET_BUNDLE_INFO_PRIVILEGED and a system
  * signature, the same pair execute() needs (see module.json5). Without them the
- * list is simply empty and everything here degrades to "the catalogue only",
- * which is what the app did before this file existed.
+ * system refuses the read: the list is empty, registryFailure() says why, and
+ * find_intent_function reports it instead of searching (an intent could not be
+ * called there either); find_sdk_function does not need this list.
  */
 
 import { insightIntentDriver } from '@kit.AbilityKit'
+import { BusinessError } from '@kit.BasicServicesKit'
 import { hilog } from '@kit.PerformanceAnalysisKit'
 import { trace } from './VeraTiming'
 
@@ -128,28 +130,41 @@ function domainOf(bundle: string): string {
 
 let cache: RegistryEntry[] = []
 let loading: Promise<number> | null = null
+let failure: string = ''
+
+/**
+ * Why the registry could not be read, '' when it was. insightIntentDriver is a system API: a build that is not
+ * system-signed (build-hap.sh's debug signing) is refused. find_intent_function then says why instead of searching, and
+ * find_sdk_function, which needs no registry, is not affected (DeepSeekEngine.discoveryToolResult).
+ */
+export function registryFailure(): string { return failure }
 
 /**
  * Reads the registry once and remembers it.
  *
  * Once, because it changes only when apps are installed, and the read is worth
  * hundreds of milliseconds that would otherwise sit in front of every
- * generation. The app is system-signed, so insightIntentDriver answers; a
- * failure is reported, not read as a phone without intents.
+ * generation. A refused read is kept too (registryFailure), not read as a phone
+ * without intents: the intent pool and its vectors are built once, after it,
+ * and a build that is refused once is refused every time.
  */
 export function loadRegistry(): Promise<number> {
-  if (loading === null) {
-    // A read that failed is not kept: the next search reads again.
-    let attempt = loadRegistryRead()
-    loading = attempt
-    attempt.catch((_e: Error): void => { if (loading === attempt) { loading = null } })
-  }
+  if (loading === null) { loading = loadRegistryRead() }
   return loading!
 }
 
 async function loadRegistryRead(): Promise<number> {
-  let infos = await insightIntentDriver.getAllInsightIntentInfo(
-    insightIntentDriver.GetInsightIntentFlag.GET_FULL_INSIGHT_INTENT)
+  let infos: insightIntentDriver.InsightIntentInfo[] = []
+  try {
+    infos = await insightIntentDriver.getAllInsightIntentInfo(
+      insightIntentDriver.GetInsightIntentFlag.GET_FULL_INSIGHT_INTENT)
+  } catch (e) {
+    let code = (e as BusinessError).code
+    failure = (code !== undefined ? 'error ' + code.toString() + ': ' : '') + (e as Error).message
+    cache = []
+    hilog.warn(DOMAIN, 'VERA', 'VERA-REGISTRY the phone\'s intents could not be read: ' + failure)
+    return 0
+  }
   let entries: RegistryEntry[] = []
   for (let info of infos) {
     let entry = flatten(info)
@@ -264,97 +279,11 @@ function modeName(mode: number): string {
   return mode === 0 ? 'foreground' : mode === 1 ? 'background' : 'other'
 }
 
-/**
- * The words of a request, for matching against an intent name.
- *
- * Splitting on spaces alone is not enough, and the difference is not small: a
- * request ending "look through my contacts, and add one" carries the token
- * "contacts," which is a substring of nothing, so all eight of the Contacts
- * app's intents score zero and none of them reaches the prompt. Every sentence
- * a person writes has commas in it, and the keyword is usually the last word of
- * its clause, which is exactly where the comma goes.
- *
- * So anything that is not a letter or a digit separates words. Short words are
- * still dropped by the caller, not here.
- */
-export function requestWords(request: string): string[] {
-  let cleaned = request.toLowerCase().replace(new RegExp('[^a-z0-9]+', 'g'), ' ')
-  let words: string[] = []
-  for (let word of cleaned.split(' ')) {
-    if (word.length > 0) { words.push(word) }
-  }
-  return words
-}
-
 /** How many intents were found, for the log and the status line. */
 export function registrySize(): number { return cache.length }
 
 /** Everything the phone has and we can call, for the selection step. */
 export function registryEntries(): RegistryEntry[] { return cache }
-
-/**
- * The chosen addresses, then whatever lexical matches still fit.
- *
- * Chosen first because a model that was told "this one" should see it at the
- * top; the lexical tail is there because the chooser answers in the dark -- it
- * sees intent names and nothing else -- and a word the person actually typed is
- * a signal worth spending the rest of the budget on.
- *
- * Budget in characters, not lines: an address runs 70 to 110 characters
- * depending on the app, and a line count would quietly mean twice the prompt
- * for one request and half for another.
- */
-export function describeTargetsForPrompt(chosen: string[], request: string,
-    budgetChars: number = 2000): string {
-  if (cache.length === 0) { return '' }
-  let lines: string[] = []
-  let used = 0
-  let taken: string[] = []
-  for (let target of chosen) {
-    for (let entry of cache) {
-      if (entry.target !== target || taken.indexOf(target) >= 0) { continue }
-      let line = renderEntry(entry)
-      if (used + line.length > budgetChars) { continue }
-      lines.push(line); used = used + line.length; taken.push(target)
-    }
-  }
-  // The lexical tail: every word of the request that is long enough to mean
-  // something, scored against the name and the bundle.
-  let words = requestWords(request)
-  let scored: RegistryEntry[] = []
-  let scores: Map<string, number> = new Map<string, number>()
-  for (let entry of cache) {
-    if (taken.indexOf(entry.target) >= 0) { continue }
-    let haystack = (entry.intentName + ' ' + entry.bundle).toLowerCase()
-    let score = 0
-    for (let word of words) {
-      if (word.length < 4) { continue }
-      if (haystack.indexOf(word) >= 0) { score = score + 1 }
-    }
-    if (score === 0) { continue }
-    if (entry.params.length > 0) { score = score + 1 }
-    scores.set(entry.target, score)
-    scored.push(entry)
-  }
-  scored.sort((a: RegistryEntry, b: RegistryEntry) => {
-    let sa = scores.get(a.target) as number
-    let sb = scores.get(b.target) as number
-    if (sa !== sb) { return sb - sa }
-    return a.target < b.target ? -1 : 1
-  })
-  for (let entry of scored) {
-    let line = renderEntry(entry)
-    if (used + line.length > budgetChars) { break }
-    lines.push(line); used = used + line.length
-  }
-  return lines.join('\n')
-}
-
-function renderEntry(entry: RegistryEntry): string {
-  let line = '  ' + entry.target + '  [' + entry.modes + ']'
-  if (entry.params.length > 0) { line = line + '  parameters: ' + entry.params.join(' ') }
-  return line + '\n'
-}
 
 /** Every domain the registry has anything in, for the questions Jev is asked. */
 export function registryDomains(): string[] {
@@ -363,55 +292,4 @@ export function registryDomains(): string[] {
     if (seen.indexOf(entry.domain) < 0) { seen.push(entry.domain) }
   }
   return seen
-}
-
-/**
- * The intents worth showing for this request, as prompt lines.
- *
- * Two filters, cheapest first. The domains come from the selection step, which
- * asked a model one question per domain. Inside a domain the entries are ranked
- * by how many words of the request they echo -- a poor signal on its own, and a
- * perfectly good tiebreaker once the domain is already right.
- *
- * Capped, because the point of selecting was to keep the prompt affordable: 30
- * lines is about 3 KB against a prompt of 22 KB.
- */
-export function describeRegistryForPrompt(domains: string[], request: string, limit: number = 30): string {
-  if (cache.length === 0) { return '' }
-  let wanted: RegistryEntry[] = []
-  for (let entry of cache) {
-    if (domains.length === 0 || domains.indexOf(entry.domain) >= 0) { wanted.push(entry) }
-  }
-  if (wanted.length === 0) { return '' }
-  let words = requestWords(request)
-  let scored: RegistryEntry[] = []
-  let scores: Map<string, number> = new Map<string, number>()
-  for (let entry of wanted) {
-    let haystack = (entry.intentName + ' ' + entry.bundle + ' ' + entry.words).toLowerCase()
-    let score = 0
-    for (let word of words) {
-      if (word.length < 4) { continue }
-      if (haystack.indexOf(word) >= 0) { score = score + 1 }
-    }
-    // A declared parameter list is worth more than a bare name: it is the only
-    // contract the phone offers, and the 13 intents that have one are exactly
-    // the ones a model can call correctly without being told anything else.
-    if (entry.params.length > 0) { score = score + 1 }
-    scores.set(entry.target, score)
-    scored.push(entry)
-  }
-  scored.sort((a: RegistryEntry, b: RegistryEntry) => {
-    let sa = scores.get(a.target) as number
-    let sb = scores.get(b.target) as number
-    if (sa !== sb) { return sb - sa }
-    return a.target < b.target ? -1 : 1
-  })
-  let lines: string[] = []
-  for (let i = 0; i < scored.length && i < limit; i++) {
-    let entry = scored[i]
-    let line = '  ' + entry.target + '  [' + entry.modes + ']'
-    if (entry.params.length > 0) { line = line + '  parameters: ' + entry.params.join(' ') }
-    lines.push(line)
-  }
-  return lines.join('\n')
 }

@@ -46,6 +46,7 @@ import { IntentEntry } from './VeraIntentIndex'
 import { findSdkFunctionByEmbedding } from './VeraSdkEmbeddingCache'
 import { isSdkTargetImplemented } from './VeraSdkBackend'
 import { findIntentFunctionByEmbedding } from './VeraIntentEmbeddingCache'
+import { registryFailure } from './VeraIntentRegistry'
 import { searchReady, SearchStatusListener } from './VeraCapabilities'
 import { findUiComponentsByEmbedding } from './VeraUiIndex'
 import { describeComponents, optionalComponents } from './VeraUiCatalog'
@@ -375,6 +376,11 @@ export async function discoveryToolResult(name: string, need: string, round: num
   } catch (e) {
     throwIfCancelled(cancellation)
     return searchUnavailable(name, need, Date.now() - waitStartedAt, round, (e as Error).message, unavailable)
+  }
+  if (name === INTENT_TOOL_NAME && registryFailure().length > 0) {
+    // The SDK is searched without the registry; intents are not, and could not be called either.
+    return searchUnavailable(name, need, Date.now() - waitStartedAt, round,
+      'the phone\'s intents could not be read: ' + registryFailure(), unavailable)
   }
   let waitMs = Date.now() - waitStartedAt
   let startedAt = Date.now()
@@ -890,7 +896,8 @@ export class DeepSeekEngine {
 
   /**
    * The sketch for VeraCompose.ets: the request as JSON data, no code. Thinking off and a small
-   * budget, like extractUiNeeds; null on any failure, and the caller generates from scratch.
+   * budget, like extractUiNeeds. It is always the cloud model's (CLOUD_ONLY): null without a cloud key, and the caller
+   * generates from scratch; a request the model did not answer throws modelUnreachableError (ModelUnreachable.ets).
    */
   async extractSketch(systemPrompt: string, userPrompt: string,
       onText: (soFar: string) => void = (_t: string): void => {}, thinking: boolean = false,
@@ -935,6 +942,8 @@ export class DeepSeekEngine {
       throwIfCancelled(this.operationCancellation)
       console.warn('VERA-COMPOSE sketch failed: ' + (e as Error).message)
       this.recordSideCall(thinking ? 'Plan of needs, thinking' : 'Plan of needs', startedAt, null)
+      // The model on the phone with no cloud key: there is no plan, and the screen is written whole on the phone.
+      if (!settings.hasCloudKey()) { return null }
       // The request itself failed (streamOnce throws only for that): not a plan that could not be used, which is asked for again.
       throw modelUnreachableError((e as Error).message)
     } finally {

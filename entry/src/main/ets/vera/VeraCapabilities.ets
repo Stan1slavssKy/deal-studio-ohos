@@ -143,7 +143,7 @@ export function ensureCapabilities(context: common.Context): Promise<void> {
 export async function searchReady(onStatus?: SearchStatusListener, cancellation?: OperationCancellation): Promise<void> {
   throwIfCancelled(cancellation)
   if (started === null) { throw new Error('the phone\'s function search was never started (ensureCapabilities)') }
-  let ready = begin()
+  let preparing = begin()
   let listener: SearchStatusListener = onStatus !== undefined ? onStatus : (_status: string): void => {}
   if (status.length > 0) { listener(status) }
   listeners.push(listener)
@@ -151,7 +151,7 @@ export async function searchReady(onStatus?: SearchStatusListener, cancellation?
   try {
     await new Promise<void>((resolve, reject) => {
       if (cancellation !== undefined) { unregister = cancellation.onCancel((): void => { reject(cancellationError()) }) }
-      ready.then(resolve, reject)
+      preparing.then(resolve, reject)
     })
   } finally {
     unregister()

@@ -1,8 +1,7 @@
 /**
  * Ranks find_sdk_function's candidates for every case in
  * entry/src/main/resources/rawfile/sdk-selection-gold.json, by the embedding
- * search over the whole index. One hilog line per case; `bonus=off` stays in
- * the line because tools/eval-sdk-selection.py keys on it -- there is no bonus. The phone only reports rankings; tools/eval-sdk-selection.py
+ * search over the whole index. One hilog line per case. The phone only reports rankings; tools/eval-sdk-selection.py
  * scores them against the gold grades, so grades can change without rebuilding.
  *
  *   hdc shell aa start -a EntryAbility -b com.vera.probe.dyn --ps veraSdkEval 1
@@ -53,7 +52,7 @@ export async function runSdkEval(mgr: resourceManager.ResourceManager): Promise<
   hilog.info(DOMAIN, 'VERA', 'VERA-SDKEVAL start cases=' + cases.length.toString())
   for (let c of cases) {
     let embed = await findSdkFunctionByEmbedding(c.need, 8)
-    hilog.info(DOMAIN, 'VERA', 'VERA-SDKEVAL id=' + c.id + ' path=embed bonus=off ranks=' + describe(embed))
+    hilog.info(DOMAIN, 'VERA', 'VERA-SDKEVAL id=' + c.id + ' ranks=' + describe(embed))
   }
   hilog.info(DOMAIN, 'VERA', 'VERA-SDKEVAL done')
 }

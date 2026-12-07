@@ -35,6 +35,7 @@ const {OperationController, PredicateCancellation, isCancelled, throwIfCancelled
 const capabilities = loadVera('VeraCapabilities')
 const sdkEmbedding = loadVera('VeraSdkEmbeddingCache')
 const intentEmbedding = loadVera('VeraIntentEmbeddingCache')
+const registry = loadVera('VeraIntentRegistry')
 const {resetToolLog, toolCalls} = loadVera('ToolLog')
 const {resetServiceHealth, serviceNotes, SERVICE_SEARCH} = loadVera('ServiceHealth')
 
@@ -537,6 +538,19 @@ async function discoveryUnavailable() {
       })
     })
   }
+  // A registry the system refused: the intent tool says why without searching, the SDK tool still searches.
+  await patched([
+    [capabilities, 'searchReady', async () => {}],
+    [registry, 'registryFailure', () => 'error 202: not a system app'],
+    [sdkEmbedding, 'findSdkFunctionByEmbedding', async () => []],
+    [intentEmbedding, 'findIntentFunctionByEmbedding', async () => { throw Error('the intents were searched') }]
+  ], async () => {
+    resetToolLog()
+    const intents = JSON.parse(await discoveryToolResult('find_intent_function', 'need'))
+    assert.ok(intents.error.includes('the phone\'s intents could not be read: error 202: not a system app'), intents.error)
+    assert.deepEqual(JSON.parse(await discoveryToolResult('find_sdk_function', 'need')).results, [])
+    assert.deepEqual(toolCalls().map(c => c.ok), [false, true])
+  })
   // A search that answers counts as answered.
   await patched([
     [capabilities, 'searchReady', async () => {}],

@@ -17,7 +17,7 @@ function fixture(options = {}) {
   const stubs = {
     '@kit.PerformanceAnalysisKit': {hilog:{info(){},warn(){}}},
     '@kit.CoreFileKit':{fileIo:{mkdirSync(){},unlinkSync(){throw Error('absent')},renameSync(from,to){events.push('rename');assert.equal(from,to+'.part');exists=true}}},
-    '@kit.AbilityKit': {common:{},insightIntentDriver:{GetInsightIntentFlag:{GET_FULL_INSIGHT_INTENT:1}, async getAllInsightIntentInfo(){events.push('registry');if(options.delayed)await gate;if(state.indexFails)throw Error('registry unavailable');events.push('registry-done');return []}}},
+    '@kit.AbilityKit': {common:{},insightIntentDriver:{GetInsightIntentFlag:{GET_FULL_INSIGHT_INTENT:1}, async getAllInsightIntentInfo(){events.push('registry');if(options.delayed)await gate;if(state.indexFails||options.registryFails){events.push('registry-refused');throw Object.assign(Error('not a system app'),{code:202})}events.push('registry-done');return []}}},
     // The download: progress, then success, or a failure for the first `failDownloads` tries.
     '@kit.BasicServicesKit': {request:{async downloadFile(_context,config){events.push('download');assert(config.filePath.endsWith('.part'));const failing=downloads++<(options.failDownloads||0)
       return {on(name,fn){if(name==='progress')setImmediate(()=>fn(118,236));if(name==='fail'&&failing)setImmediate(()=>setImmediate(()=>fn(13)));if(name==='complete'&&!failing)setImmediate(()=>setImmediate(fn))}}}}},
@@ -29,7 +29,7 @@ function fixture(options = {}) {
       async loadEmbeddingModel(){events.push('model');loads++;assert(exists,'the model is loaded only once it is on disk');return !(options.modelFails&&loads===1)}},
     './VeraSdkEmbeddingCache':{async loadSdkEmbeddings(){assert(events.includes('model'));assert(load('VeraSdkIndex').sdkIndexSize()>0);events.push('sdk-vectors')}},
     './VeraCeliaIntentEmbeddingCache':{async loadCeliaIntentEmbeddings(){assert(events.includes('model'));events.push('celia-vectors')}},
-    './VeraIntentEmbeddingCache':{async loadIntentEmbeddings(_dir,_mgr,say){assert(events.includes('registry-done'));say('Preparing the phone\'s actions for search: 0 of 2');events.push('intent-vectors')}},
+    './VeraIntentEmbeddingCache':{async loadIntentEmbeddings(_dir,_mgr,say){assert(events.includes('registry-done')||events.includes('registry-refused'));say('Preparing the phone\'s actions for search: 0 of 2');events.push('intent-vectors')}},
      ...options.dependencies
   }
   for (const name of options.real || []) delete stubs[name]  // the module itself, not its stand-in
@@ -134,10 +134,18 @@ async function test(name,fn){try{const observed=await fn();checks.push({name,sta
  })
  await test('An index read that failed is read again',async()=>{
    const f=fixture({indexFails:true}), sdk=f.load('VeraSdkIndex'), registry=f.load('VeraIntentRegistry'), discovery=f.load('VeraDiscovery')
-   await assert.rejects(sdk.loadSdkIndex({}),/unavailable/);await assert.rejects(registry.loadRegistry(),/unavailable/)
+   await assert.rejects(sdk.loadSdkIndex({}),/unavailable/)
    await assert.rejects(discovery.loadDiscovery('/test',{}),/unavailable/)
    f.state.indexFails=false
-   assert.equal(await sdk.loadSdkIndex({}),1);assert.equal(await registry.loadRegistry(),0);await discovery.loadDiscovery('/test',{})
+   assert.equal(await sdk.loadSdkIndex({}),1);await discovery.loadDiscovery('/test',{})
+   return f.events
+ })
+ await test('A registry the system refuses leaves the SDK searchable and says why',async()=>{
+   const f=fixture({registryFails:true}), service=f.load('VeraCapabilities'), registry=f.load('VeraIntentRegistry')
+   await service.ensureCapabilities(f.context);await service.searchReady()
+   assert.equal(await registry.loadRegistry(),0);assert.equal(registry.registryFailure(),'error 202: not a system app')
+   once(f.events,['registry-refused','model','sdk-vectors','celia-vectors','intent-vectors'])
+   await service.searchReady();assert.equal(f.events.filter(x=>x==='registry-refused').length,1,'a refused read is not repeated')
    return f.events
  })
  await test('A failed preparation is tried again only after every loader has finished',async()=>{
