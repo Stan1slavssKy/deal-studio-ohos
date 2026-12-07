@@ -297,8 +297,10 @@ static bool embed_load(const std::string& model_path, int n_ctx, int n_threads) 
     return true;
 }
 
-// One L2-normalized vector per text, in order; a text that fails to embed (too long for n_ctx,
-// decode error) is an empty vector. Caller holds g_embed_mutex.
+// One L2-normalized vector per text, in order. A text longer than n_ctx is embedded from its first
+// n_ctx tokens (its closing special token kept), as sentence-transformers truncates: a long query
+// (a chat message with text pasted in) is still searched. A text that fails to embed (empty, decode
+// error) is an empty vector. Caller holds g_embed_mutex.
 static std::vector<std::vector<float>> embed_texts(const std::vector<std::string>& texts) {
     std::vector<std::vector<float>> out(texts.size());
     if (!g_embed_model || !g_embed_ctx) { return out; }
@@ -309,9 +311,16 @@ static std::vector<std::vector<float>> embed_texts(const std::vector<std::string
         const std::string& text = texts[i];
         int n_tok = llama_tokenize(vocab, text.c_str(), text.size(), nullptr, 0, true, true);
         int n_tok_abs = n_tok < 0 ? -n_tok : n_tok;
-        if (n_tok_abs == 0 || n_tok_abs > n_ctx) { continue; }
+        if (n_tok_abs == 0 || n_ctx <= 0) { continue; }
         std::vector<llama_token> tokens(n_tok_abs);
-        llama_tokenize(vocab, text.c_str(), text.size(), tokens.data(), tokens.size(), true, true);
+        if (llama_tokenize(vocab, text.c_str(), text.size(), tokens.data(), tokens.size(), true, true) != n_tok_abs) {
+            continue;
+        }
+        if (n_tok_abs > n_ctx) {
+            llama_token last = tokens.back();
+            tokens.resize(n_ctx);
+            if (llama_vocab_is_eog(vocab, last)) { tokens.back() = last; }
+        }
 
         llama_memory_clear(llama_get_memory(g_embed_ctx), true);
         llama_batch batch = llama_batch_get_one(tokens.data(), tokens.size());
@@ -402,8 +411,9 @@ struct EmbedBatchWork {
 };
 
 // llamaEmbedBatch(texts: string[]): Promise<number[][]>
-// One L2-normalized vector per input text, in order; a text that fails to
-// embed (too long for n_ctx, decode error) comes back as an empty array --
+// One L2-normalized vector per input text, in order (one longer than n_ctx
+// from its first n_ctx tokens: embed_texts); a text that fails to embed
+// (empty, decode error) comes back as an empty array --
 // VeraEmbeddings.ets treats that element as "skip", never as a reason to
 // fail the whole batch. The texts are copied on the UI thread, embedded on a
 // worker, and turned back into arrays on the UI thread.

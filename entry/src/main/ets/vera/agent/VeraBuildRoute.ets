@@ -210,6 +210,18 @@ export async function buildScreen(request: RouteRequest, host: AgentHost): Promi
       cancelled.kind = OUTCOME_CANCELLED
       return cancelled
     }
+    if (isModelUnreachable(e as Error)) {
+      // The model did not answer outside the agent (whether this is a game, briefSurface; the whole screen): nothing else needs
+      // it less, so the screen is not built and the reason is said.
+      if (outcome.agent === null) {
+        let result = new AgentResult()
+        result.note = (e as Error).message
+        outcome.agent = result
+      }
+      outcome.kind = OUTCOME_NOT_BUILT
+      outcome.reason = (e as Error).message
+      return outcome
+    }
     throw (e as Error)
   }
 }

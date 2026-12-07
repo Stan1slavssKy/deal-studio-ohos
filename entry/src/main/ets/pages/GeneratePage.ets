@@ -60,7 +60,7 @@ import { projectIconResource } from '../vera/ProjectIcons'
 import { suggestAppName, suggestAppIcon } from '../vera/AppName'
 import { app, PrimaryButton, TonalButton, QuietButton } from '../components/AppStyle'
 import { MetricCard, MetricTile, MetricChip, MetricLine } from '../components/MetricCard'
-import { buildScreen, RouteRequest, RouteOutcome, OUTCOME_AGENT, OUTCOME_CANCELLED } from '../vera/agent/VeraBuildRoute'
+import { buildScreen, RouteRequest, RouteOutcome, OUTCOME_AGENT, OUTCOME_CANCELLED, OUTCOME_NOT_BUILT } from '../vera/agent/VeraBuildRoute'
 import { templateSelectEnabled } from '../vera/VeraTemplateSelectFlag'
 import { ToolCall, ToolTotal, toolCalls, resetToolLog, toolTotals, toolMs } from '../vera/ToolLog'
 import { ServiceNote, serviceNotes, resetServiceHealth, describeService, silent, serviceTrouble } from '../vera/ServiceHealth'
@@ -1356,7 +1356,16 @@ export struct GeneratePage {
     // A screen that shows a figure of the real world as it is now is built like any other: the plan names it a live figure and
     // the live_figure section fetches it (LiveBlock.ets).
     if (route.agent !== null) {
-      this.tryRoute(this.prompt.trim(), route, operation)
+      let run = this.runId
+      this.tryRoute(this.prompt.trim(), route, operation).catch((e: Error): void => {
+        // Past the route (showing what it built): the run still ends, so the screen is not left generating.
+        console.error('VERA-ROUTE showing the outcome failed: ' + (e.stack ?? String(e)))
+        if (run !== this.runId || operation.isCancelled()) { return }
+        this.generating = false
+        this.status = 'Not built: ' + (e.message ?? String(e))
+        this.traceEnd('not built: ' + (e.message ?? String(e)))
+        this.finishMetrics(run)
+      })
       return
     }
     this.startAttemptOne(this.prompt.trim(), operation)
@@ -1378,7 +1387,11 @@ export struct GeneratePage {
       outcome = await this.metricWork(run, (): Promise<RouteOutcome> => buildScreen(route, host))
     } catch (e) {
       if (run !== this.runId || operation.isCancelled()) { return }
-      throw (e as Error)
+      // A fault the route did not turn into an outcome: the run ends not built, with why, instead of staying on its status line.
+      console.error('VERA-ROUTE failed: ' + ((e as Error).stack ?? String(e)))
+      outcome = new RouteOutcome()
+      outcome.kind = OUTCOME_NOT_BUILT
+      outcome.reason = (e as Error).message ?? String(e)
     }
     if (run !== this.runId || operation.isCancelled()) { return }
     if (outcome.kind === OUTCOME_CANCELLED) {

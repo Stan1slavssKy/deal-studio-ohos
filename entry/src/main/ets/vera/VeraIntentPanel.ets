@@ -6,7 +6,7 @@
 
 import { IntentEntry } from './VeraIntentIndex'
 import { findIntentFunctionByEmbedding } from './VeraIntentEmbeddingCache'
-import { searchReady, SearchStatusListener } from './VeraCapabilities'
+import { searchReady, SearchStatusListener, SEARCH_INTENTS, TOOL_WAIT_MS } from './VeraCapabilities'
 import { OperationCancellation, throwIfCancelled } from './OperationCancellation'
 import { registryEntries, registryFailure } from './VeraIntentRegistry'
 import { celiaIntentIndexEntries } from './VeraCeliaIntentIndex'
@@ -26,7 +26,7 @@ const PANEL_KIND: string = 'intent_panel'
  */
 export async function intentCandidates(prompt: string, limit: number = CANDIDATE_LIMIT,
     cancellation?: OperationCancellation, onStatus?: SearchStatusListener): Promise<IntentEntry[]> {
-  await searchReady(onStatus, cancellation)
+  await searchReady(onStatus, cancellation, SEARCH_INTENTS, TOOL_WAIT_MS)
   if (registryFailure().length > 0) { throw new Error('the phone\'s intents could not be read: ' + registryFailure()) }
   return findIntentFunctionByEmbedding(prompt, limit)
 }

@@ -14,6 +14,8 @@ export function appAgentHost(status: (text: string) => void, preview: (vbc2: str
     cancelled: () => boolean = (): boolean => false, language: string = '', surfaceGuide: string = '',
     cancellation?: OperationCancellation): AgentHost {
   let host = new AgentHost()
+  /** The route's own status line, put back after a search has waited for its model. */
+  let shown = ''
   host.cancellation = cancellation
   host.cancelled = (): boolean => cancelled() || (cancellation !== undefined && cancellation.isCancelled())
   let operation = cancellation !== undefined ? cancellation : agentCancellation(host)
@@ -64,8 +66,13 @@ export function appAgentHost(status: (text: string) => void, preview: (vbc2: str
   host.lookup = async (need: string): Promise<string> => {
     checkAgent(host)
     let asked = need.substring(0, 300)
-    // What the search waits for (its model's download on the first start); the route says what it does next itself.
-    let waiting = (text: string): void => { if (text.length > 0) { host.status(text) } }
+    // What the search waits for (its model's download on the first start), then, once it is ready (''), the route's own
+    // line again: the route says what it does next only when it next does something.
+    let waited = false
+    let waiting = (text: string): void => {
+      if (host.cancelled()) { return }
+      if (text.length > 0) { waited = true; status(text) } else if (waited) { waited = false; status(shown) }
+    }
     try {
       let sdk = await discoveryToolResult('find_sdk_function', asked, 0, operation, waiting)
       traceLookup('find_sdk_function', asked, sdk)
@@ -95,7 +102,10 @@ export function appAgentHost(status: (text: string) => void, preview: (vbc2: str
     fields['lookup'] = r.lookup
     trace('hole', fields)
   }
-  host.status = (text: string): void => { if (!host.cancelled()) { status(text) } }
+  host.status = (text: string): void => {
+    shown = text
+    if (!host.cancelled()) { status(text) }
+  }
   host.preview = (vbc2: string): void => { if (!host.cancelled()) { preview(vbc2) } }
   return host
 }

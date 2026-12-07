@@ -80,21 +80,40 @@ function readVectors(obj: Record<string, Object>): Map<string, number[]> {
   return out
 }
 
-/** What this phone embedded itself before; nothing on its first start. */
-function readPhoneVectors(filesDir: string): Map<string, number[]> {
-  try {
-    return readVectors(JSON.parse(fs.readTextSync(phoneFilePath(filesDir))) as Record<string, Object>)
-  } catch (_e) {
-    return new Map<string, number[]>()  // no file yet
-  }
+/** What this phone embedded itself before, and the texts it could not embed; nothing on its first start. */
+class PhoneVectors {
+  vectors: Map<string, number[]> = new Map<string, number[]>()
+  failed: Set<string> = new Set<string>()
 }
 
-function writePhoneVectors(filesDir: string, own: Map<string, number[]>): void {
+function readPhoneVectors(filesDir: string): PhoneVectors {
+  let out = new PhoneVectors()
+  try {
+    let obj = JSON.parse(fs.readTextSync(phoneFilePath(filesDir))) as Record<string, Object>
+    out.vectors = readVectors(obj)
+    let failed = obj['failed'] as Object[]
+    if (Array.isArray(failed)) {
+      for (let key of failed) {
+        if (typeof key === 'string') { out.failed.add(key as string) }
+      }
+    }
+  } catch (_e) {}  // no file yet
+  return out
+}
+
+/**
+ * `failed`: the keys of texts the model gave no vector for. Keyed by text (entryKey), so one that changes is tried again; one
+ * that does not is not embedded, nor the file rewritten, on every start.
+ */
+function writePhoneVectors(filesDir: string, own: Map<string, number[]>, failed: Set<string>): void {
   let rows: Record<string, Object> = {}
   own.forEach((v: number[], key: string) => { rows[key] = v })
   let obj: Record<string, Object> = {}
   obj['dimension'] = dimension
   obj['vectors'] = rows
+  let failedKeys: string[] = []
+  failed.forEach((key: string) => { failedKeys.push(key) })
+  obj['failed'] = failedKeys
   let file = fs.openSync(phoneFilePath(filesDir), fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC)
   try {
     fs.writeSync(file.fd, JSON.stringify(obj))
@@ -121,36 +140,49 @@ export async function loadIntentEmbeddings(filesDir: string, mgr: resourceManage
   // The phone's own vectors of texts that no longer exist are dropped, so the file does not grow by a copy each time the
   // descriptions are rewritten.
   let own: Map<string, number[]> = new Map<string, number[]>()
+  let failed: Set<string> = new Set<string>()
   let stale = 0
-  readPhoneVectors(filesDir).forEach((v: number[], key: string) => {
+  let saved = readPhoneVectors(filesDir)
+  saved.vectors.forEach((v: number[], key: string) => {
     if (live.has(key) && !vectors.has(key) && v.length === dimension) { own.set(key, v); vectors.set(key, v) } else { stale++ }
   })
+  saved.failed.forEach((key: string) => {
+    if (live.has(key) && !vectors.has(key)) { failed.add(key) } else { stale++ }
+  })
   // celia's entries are scored from their own corpus (VeraCeliaIntentEmbeddingCache.ets), never embedded here.
-  let missing = entries.filter((e: IntentEntry): boolean => e.kind !== 'celia' && !vectors.has(entryKey(e)))
+  let missing = entries.filter((e: IntentEntry): boolean =>
+    e.kind !== 'celia' && !vectors.has(entryKey(e)) && !failed.has(entryKey(e)))
   let startedAt = Date.now()
-  for (let start = 0; start < missing.length; start += CHUNK_SIZE) {
-    onStatus('Preparing the phone\'s actions for search: ' + start.toString() + ' of ' + missing.length.toString())
-    let chunk = missing.slice(start, Math.min(start + CHUNK_SIZE, missing.length))
-    let vecs = await embedBatch(chunk.map((e: IntentEntry): string => entryEmbeddingText(e)))
-    if (vecs === null) { throw new Error('the search model stopped embedding') }
-    for (let i = 0; i < chunk.length; i++) {
-      // A text the model could not embed (longer than its context) stays without a vector and is not found.
-      if (vecs[i].length !== dimension) { continue }
-      own.set(entryKey(chunk[i]), vecs[i])
-      vectors.set(entryKey(chunk[i]), vecs[i])
+  let added = 0
+  let refused = 0
+  try {
+    for (let start = 0; start < missing.length; start += CHUNK_SIZE) {
+      onStatus('Preparing the phone\'s actions for search: ' + start.toString() + ' of ' + missing.length.toString())
+      let chunk = missing.slice(start, Math.min(start + CHUNK_SIZE, missing.length))
+      let vecs = await embedBatch(chunk.map((e: IntentEntry): string => entryEmbeddingText(e)))
+      if (vecs === null) { throw new Error('the search model stopped embedding') }
+      for (let i = 0; i < chunk.length; i++) {
+        // A text the model gives no vector for (an empty one) stays without one, is not found, and is not tried again.
+        if (vecs[i].length !== dimension) { failed.add(entryKey(chunk[i])); refused++; continue }
+        own.set(entryKey(chunk[i]), vecs[i])
+        vectors.set(entryKey(chunk[i]), vecs[i])
+        added++
+      }
     }
-  }
-  if (missing.length > 0 || stale > 0) {
-    // The vectors are in memory already: a file that cannot be written (a full disk) costs only the next start's
-    // embedding, not the search.
-    try {
-      writePhoneVectors(filesDir, own)
-    } catch (e) {
-      hilog.warn(DOMAIN, 'VERA', 'VERA-INTENT-EMBED the phone\'s own vectors were not saved: ' + (e as Error).message)
+  } finally {
+    // Kept even when a chunk failed, so the next try embeds only what is still missing. The vectors are in memory already: a
+    // file that cannot be written (a full disk) costs only the next start's embedding, not the search.
+    if (added > 0 || refused > 0 || stale > 0) {
+      try {
+        writePhoneVectors(filesDir, own, failed)
+      } catch (e) {
+        hilog.warn(DOMAIN, 'VERA', 'VERA-INTENT-EMBED the phone\'s own vectors were not saved: ' + (e as Error).message)
+      }
     }
   }
   hilog.info(DOMAIN, 'VERA', 'VERA-INTENT-EMBED ' + vectors.size.toString() + ' vectors, ' + own.size.toString() +
-    ' of them the phone\'s own; embedded ' + missing.length.toString() + ' in ' + (Date.now() - startedAt).toString() + 'ms')
+    ' of them the phone\'s own; embedded ' + added.toString() + (refused > 0 ? ', ' + refused.toString() + ' without a vector' : '') +
+    ' in ' + (Date.now() - startedAt).toString() + 'ms')
 }
 
 /**

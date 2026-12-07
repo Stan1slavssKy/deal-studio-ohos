@@ -18,9 +18,11 @@ function fixture(options = {}) {
     '@kit.PerformanceAnalysisKit': {hilog:{info(){},warn(){}}},
     '@kit.CoreFileKit':{fileIo:{mkdirSync(){},unlinkSync(){throw Error('absent')},renameSync(from,to){events.push('rename');assert.equal(from,to+'.part');exists=true}}},
     '@kit.AbilityKit': {common:{},insightIntentDriver:{GetInsightIntentFlag:{GET_FULL_INSIGHT_INTENT:1}, async getAllInsightIntentInfo(){events.push('registry');if(options.delayed)await gate;if(state.indexFails||options.registryFails){events.push('registry-refused');throw Object.assign(Error('not a system app'),{code:202})}events.push('registry-done');return []}}},
-    // The download: progress, then success, or a failure for the first `failDownloads` tries.
-    '@kit.BasicServicesKit': {request:{async downloadFile(_context,config){events.push('download');assert(config.filePath.endsWith('.part'));const failing=downloads++<(options.failDownloads||0)
-      return {on(name,fn){if(name==='progress')setImmediate(()=>fn(118,236));if(name==='fail'&&failing)setImmediate(()=>setImmediate(()=>fn(13)));if(name==='complete'&&!failing)setImmediate(()=>setImmediate(fn))}}}}},
+    // The download: progress, then success, or a failure for the first `failDownloads` tries; `finishedEarly` a task that
+    // ended before its listeners were attached, so it sends no event and only its state says so.
+    '@kit.BasicServicesKit': {request:{SESSION_SUCCESSFUL:2,SESSION_FAILED:4,SESSION_RUNNING:1,async downloadFile(_context,config){events.push('download');assert(config.filePath.endsWith('.part'));const failing=downloads++<(options.failDownloads||0)
+      return {on(name,fn){if(options.finishedEarly)return;if(name==='progress')setImmediate(()=>fn(118,236));if(name==='fail'&&failing)setImmediate(()=>setImmediate(()=>fn(13)));if(name==='complete'&&!failing)setImmediate(()=>setImmediate(fn))},
+        async getTaskInfo(){return {status:options.finishedEarly?2:1}},async delete(){events.push('download-deleted');return true}}}}},
     '@kit.LocalizationKit': {resourceManager:{}},
     './LlamaEngine': {async loadRawfileText(mgr,name){events.push('read:'+name);if(options.delayed)await gate;if(state.indexFails)throw Error('index unavailable');return rawfiles[name]}},
     './VeraIntentCatalog':{INTENT_CATALOG:[],unreachableTarget:()=>false,ignoredIntent:()=>false},
@@ -161,8 +163,35 @@ async function test(name,fn){try{const observed=await fn();checks.push({name,sta
    const joined=service.searchReady().catch(e=>e);for(let i=0;i<5;i++)await pause()
    assert.equal(intentRuns,1,'a search meanwhile joins the attempt in flight')
    releaseIntent();assert.match((await first).message,/sdk vectors/);assert.match((await joined).message,/sdk vectors/)
-   await service.searchReady();assert.equal(intentRuns,2);assert.equal(maxActive,1,'never two registry embeddings at once')
+   await service.searchReady();assert.equal(sdkCalls,2,'the side that failed is read again')
+   assert.equal(intentRuns,1,'the side that was read is kept');assert.equal(maxActive,1,'never two registry embeddings at once')
    return {sdkCalls,intentRuns,maxActive}
+ })
+ await test('One side that cannot be read leaves the other searchable',async()=>{
+   const f=fixture({dependencies:{'./VeraIntentEmbeddingCache':{async loadIntentEmbeddings(){throw Error('intent vectors unreadable')}}}})
+   const service=f.load('VeraCapabilities');await service.ensureCapabilities(f.context)
+   await service.searchReady(undefined,undefined,service.SEARCH_SDK,service.TOOL_WAIT_MS)
+   await assert.rejects(service.searchReady(undefined,undefined,service.SEARCH_INTENTS,service.TOOL_WAIT_MS),/intents' vectors could not be read: intent vectors unreadable/)
+   assert.equal(f.events.filter(x=>x==='sdk-vectors').length,1,'the SDK side is read once');return f.events
+ })
+ await test('A search in a generation waits at most its limit, and the preparation goes on for the next one',async()=>{
+   const f=fixture({delayed:true}), service=f.load('VeraCapabilities');service.ensureCapabilities(f.context)
+   await assert.rejects(service.searchReady(undefined,undefined,service.SEARCH_SDK,30),/not ready after 0 s/)
+   f.release();await service.searchReady(undefined,undefined,service.SEARCH_SDK,service.TOOL_WAIT_MS)
+   once(f.events,['model','sdk-vectors']);return f.events
+ })
+ await test('After a failed download a search in a generation hears the failure instead of downloading again',async()=>{
+   const f=fixture({missingModel:true,failDownloads:1}), service=f.load('VeraCapabilities')
+   await service.ensureCapabilities(f.context);await assert.rejects(service.searchReady(),/did not download, code 13/)
+   await assert.rejects(service.searchReady(undefined,undefined,service.SEARCH_SDK,service.TOOL_WAIT_MS),/did not download, code 13/)
+   assert.equal(f.events.filter(x=>x==='download').length,1,'no second download from a tool call')
+   await service.searchReady();assert.equal(f.events.filter(x=>x==='download').length,2,'a screen\'s own retry downloads again')
+   return f.events
+ })
+ await test('A download that ended before its listeners were attached is still seen to end',async()=>{
+   const f=fixture({missingModel:true,finishedEarly:true}), service=f.load('VeraCapabilities')
+   await service.ensureCapabilities(f.context);await service.searchReady()
+   once(f.events,['download','rename','model']);return f.events
  })
  await test('A closed screen stops waiting for the search to work',async()=>{
    const f=fixture({stub:true}), service=f.load('VeraCapabilities'), {OperationController}=f.load('OperationCancellation')

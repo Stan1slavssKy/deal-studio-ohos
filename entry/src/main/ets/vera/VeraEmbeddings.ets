@@ -74,9 +74,10 @@ async function doLoad(filesDir: string): Promise<boolean> {
   }
   let config: Record<string, Object> = {}
   config['model_path'] = embedModelPath(filesDir)
-  // 512 covers this app's corpora comfortably: SDK descriptions and
-  // find_*_function "need" queries are both short, well inside
-  // EmbeddingGemma's own 512-character-per-inference limit.
+  // 512 tokens covers this app's corpora comfortably: SDK descriptions and
+  // find_*_function "need" queries are both short. A longer text (a chat
+  // message with text pasted in) is embedded from its first 512 tokens
+  // (napi_llama.cpp's embed_texts), never dropped.
   config['n_ctx'] = 512
   config['n_threads'] = 4
   let startedAt = Date.now()

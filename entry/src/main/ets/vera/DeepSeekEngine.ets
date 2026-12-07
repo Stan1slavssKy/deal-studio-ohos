@@ -47,7 +47,7 @@ import { findSdkFunctionByEmbedding } from './VeraSdkEmbeddingCache'
 import { isSdkTargetImplemented } from './VeraSdkBackend'
 import { findIntentFunctionByEmbedding } from './VeraIntentEmbeddingCache'
 import { registryFailure } from './VeraIntentRegistry'
-import { searchReady, SearchStatusListener } from './VeraCapabilities'
+import { searchReady, SearchStatusListener, SEARCH_INTENTS, SEARCH_SDK, TOOL_WAIT_MS } from './VeraCapabilities'
 import { findUiComponentsByEmbedding } from './VeraUiIndex'
 import { describeComponents, optionalComponents } from './VeraUiCatalog'
 import { TurnTiming, logTurn, logStep, trace, traceTurn } from './VeraTiming'
@@ -372,7 +372,7 @@ export async function discoveryToolResult(name: string, need: string, round: num
   }
   let waitStartedAt = Date.now()
   try {
-    await searchReady(onWait, cancellation)
+    await searchReady(onWait, cancellation, name === INTENT_TOOL_NAME ? SEARCH_INTENTS : SEARCH_SDK, TOOL_WAIT_MS)
   } catch (e) {
     throwIfCancelled(cancellation)
     return searchUnavailable(name, need, Date.now() - waitStartedAt, round, (e as Error).message, unavailable)
