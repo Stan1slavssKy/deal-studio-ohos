@@ -150,15 +150,14 @@ JevProxy still asks the cloud (it reads logprobs), Jev and Exa are not model cal
 
 What the local model is sent differs from the cloud's on the way out, and only there (the cloud's requests do not change):
 the signatures it may need, by past requests like this one (`LocalSignatures.ets`, `rawfile/local-requests.json`, the same
-index as vera-tuning's `data/v2/request-index.json`); the required parameters in the call hints of the phone functions
-found (`LocalCallHints.ets`); programs to edit or repair collapsed, with `__PASSTHROUGH__` for the fields a handler keeps
+index as vera-tuning's `data/v2/request-index.json`); programs to edit or repair collapsed, with `__PASSTHROUGH__` for the fields a handler keeps
 (`LocalPassthrough.ets`, filled out before they are checked or kept). vera-tuning's examples are rendered by this same code,
 for the model trained on `data/v2`: they apply only to a model with `requestsV2` (`LocalRequest.ets`), which VERA v2 has
 and the earlier epoch2, trained on the requests without them, did not; `local-model-check.js` holds its `requestIndex` to
 `local-requests.json`'s version. LoRA adapters (`adapterFor`): `refine` answers a change, `repair` a quoted failure, the
 model alone the rest; `adapter=` in the `VERA-LOCAL` line says which. Changing the adapter drops the kept prompt. The whole
 program written again after failed edits is offered only by a model with `rewrites` (none yet). Checks:
-`local-signatures-check.js`, `local-call-hints-check.js`, `local-passthrough-check.js`,
+`local-signatures-check.js`, `local-passthrough-check.js`,
 `tools/vera-harness/qwen-template-check.js` (with `VERA_TUNING_DIR=~/work/vera/vera-tuning` it renders the held-out
 splits through transformers too and needs the same bytes), `local-model-check.js`, and the native side on the host
 against a real GGUF: `cmake -S tools/llama-chat-test -B /tmp/llama-chat-test-build && cmake --build

@@ -34,7 +34,7 @@
  */
 
 import { INTENT_CATALOG, IntentSpec, IntentParam, unreachableTarget, ignoredIntent } from './VeraIntentCatalog'
-import { registryEntries, RegistryEntry } from './VeraIntentRegistry'
+import { registryEntries, RegistryEntry, CallParam } from './VeraIntentRegistry'
 import { CeliaIntentEntry, celiaIntentIndexEntries } from './VeraCeliaIntentIndex'
 import { loadRawfileText } from './LlamaEngine'
 import { resourceManager } from '@kit.LocalizationKit'
@@ -143,6 +143,17 @@ function catalogEntry(spec: IntentSpec): IntentEntry {
   return e
 }
 
+/**
+ * The line a model copies for a celia or registry intent: its required parameters written in as `"name", "<kind>"`
+ * pairs, the shape find_sdk_function's lines have (DeepSeekEngine.sdkCallExample), so a call that needs one never starts
+ * from an empty list; `[]` when none is required.
+ */
+export function intentCallHint(target: string, required: CallParam[], mode: string): string {
+  let pairs: string[] = []
+  for (let p of required) { pairs.push('"' + p.name + '", "<' + p.kind + '>"') }
+  return 'sdk.call("' + target + '", [' + pairs.join(', ') + '], "yourHandlerName", "' + mode + '")'
+}
+
 function rawEntry(entry: RegistryEntry): IntentEntry {
   let e = new IntentEntry()
   e.kind = 'raw'
@@ -169,7 +180,7 @@ function rawEntry(entry: RegistryEntry): IntentEntry {
   // buildStdSdkModule in VeraCompiler.ets). Argument order is (target,
   // params, handler, mode) -- mode trails because it is the optional one,
   // unlike intent.call's own (target, params, mode, handler).
-  e.callHint = 'sdk.call("' + entry.target + '", [], "yourHandlerName", "' + mode + '")'
+  e.callHint = intentCallHint(entry.target, entry.required, mode)
   return e
 }
 
@@ -211,7 +222,15 @@ export function celiaEntryIfInstalled(c: CeliaIntentEntry): IntentEntry | null {
   e.description = bits.join(', ')
   e.label = c.name
   let mode = reg.modes.indexOf('background') >= 0 ? 'background' : 'foreground'
-  e.callHint = 'sdk.call("' + reg.target + '", [], "yourHandlerName", "' + mode + '")'
+  let required: CallParam[] = []
+  for (let p of c.params) {
+    if (!p.required) { continue }
+    let param = new CallParam()
+    param.name = p.platformName  // the name the description shows (describeParamHint) and the key the target reads
+    param.kind = p.kind.length > 0 ? p.kind : 'any'
+    required.push(param)
+  }
+  e.callHint = intentCallHint(reg.target, required, mode)
   return e
 }
 

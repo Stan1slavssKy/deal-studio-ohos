@@ -48,8 +48,17 @@ export class RegistryEntry {
    * Empty exactly when params is.
    */
   paramHints: string[] = []
+  /** The parameters the schema marks required, in `params` order: what the call hint writes in (VeraIntentIndex.ets). */
+  required: CallParam[] = []
   /** displayName or keywords, when the app bothered to write them. */
   words: string = ''
+}
+
+/** A required parameter as a call hint writes it: `"name", "<kind>"`. */
+export class CallParam {
+  name: string = ''
+  /** The declared type; 'any' when the schema gives none. */
+  kind: string = ''
 }
 
 /**
@@ -200,6 +209,7 @@ function flatten(info: insightIntentDriver.InsightIntentInfo): RegistryEntry | n
   entry.domain = domainOf(info.bundleName)
   let names: string[] = []
   let hints: string[] = []
+  let needed: CallParam[] = []
   let declared = info.parameters
   // Confirmed on device (VERA-PARAM-SHAPE, since removed): parameters is a
   // JSON Schema object -- {type, properties, required, ...} -- not a flat
@@ -221,17 +231,27 @@ function flatten(info: insightIntentDriver.InsightIntentInfo): RegistryEntry | n
       for (let key of Object.keys(propsRecord)) {
         names.push(key)
         let propSchema = propsRecord[key]
+        let kind = 'any'
         if (propSchema !== undefined && propSchema !== null && typeof propSchema === 'object') {
           hints.push(describeSchemaProperty(key, required.indexOf(key) >= 0,
             propSchema as Record<string, Object>))
+          let typeVal = (propSchema as Record<string, Object>)['type']
+          if (typeof typeVal === 'string') { kind = typeVal as string }
         } else {
           hints.push(key)
+        }
+        if (required.indexOf(key) >= 0) {
+          let param = new CallParam()
+          param.name = key
+          param.kind = kind
+          needed.push(param)
         }
       }
     }
   }
   entry.params = names
   entry.paramHints = hints
+  entry.required = needed
   let words: string[] = []
   if (info.displayName.length > 0) { words.push(info.displayName) }
   for (let keyword of info.keywords) { words.push(keyword) }
