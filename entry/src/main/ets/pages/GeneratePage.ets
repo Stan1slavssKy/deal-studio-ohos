@@ -507,6 +507,8 @@ export struct GeneratePage {
   private genStartTime: number = 0
   private cancelRequested: boolean = false
   private activeOperation: OperationController = new OperationController()
+  /** Cancelled when the page goes, so its wait for the search (ensureEmbeddingsReady) does not outlive it. */
+  private pageLife: OperationController = new OperationController()
   // The server request is the only GeneratePage operation whose transport is
   // owned directly by this page; retain its destroy function so Stop and page
   // disposal can interrupt the in-flight HTTP request, not only ignore its result.
@@ -950,6 +952,7 @@ export struct GeneratePage {
 
   aboutToDisappear(): void {
     this.disposed = true
+    this.pageLife.cancel()
     this.snapshotRequestId++
     this.snapshotting = false
     if (this.readyNoteTimer >= 0) {
@@ -1242,7 +1245,7 @@ export struct GeneratePage {
       await searchReady()
     } catch (e) {
       console.warn('VERA-CAPABILITIES ' + (e as Error).message)
-      await searchSucceeded()
+      if (!await searchSucceeded(this.pageLife)) { return }  // the page went first
     }
     if (this.disposed) { return }
     let uiPromise = ensureUiEmbeddings(context.filesDir)

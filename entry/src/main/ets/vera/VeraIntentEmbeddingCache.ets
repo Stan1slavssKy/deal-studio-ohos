@@ -140,7 +140,15 @@ export async function loadIntentEmbeddings(filesDir: string, mgr: resourceManage
       vectors.set(entryKey(chunk[i]), vecs[i])
     }
   }
-  if (missing.length > 0 || stale > 0) { writePhoneVectors(filesDir, own) }
+  if (missing.length > 0 || stale > 0) {
+    // The vectors are in memory already: a file that cannot be written (a full disk) costs only the next start's
+    // embedding, not the search.
+    try {
+      writePhoneVectors(filesDir, own)
+    } catch (e) {
+      hilog.warn(DOMAIN, 'VERA', 'VERA-INTENT-EMBED the phone\'s own vectors were not saved: ' + (e as Error).message)
+    }
+  }
   hilog.info(DOMAIN, 'VERA', 'VERA-INTENT-EMBED ' + vectors.size.toString() + ' vectors, ' + own.size.toString() +
     ' of them the phone\'s own; embedded ' + missing.length.toString() + ' in ' + (Date.now() - startedAt).toString() + 'ms')
 }

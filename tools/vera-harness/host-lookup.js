@@ -178,7 +178,22 @@ async function find(tool, query) {
   return loadVera('DeepSeekEngine').discoveryToolResult(tool, query, 0)
 }
 
-module.exports = {install, ready, find}
+/**
+ * The functions an answer names, in its order: an SDK result's `target`, an intent result's address (its `call`, as
+ * DeepSeekEngine.ets's intentResultsJson writes it, kind first). [] for an answer without results.
+ */
+function answerTargets(text) {
+  let body
+  try { body = JSON.parse(text) } catch (_e) { return [] }
+  if (body === null || !Array.isArray(body.results)) return []
+  return body.results.map(r => {
+    if (typeof r.target === 'string') return r.target
+    const m = /sdk\.call\("([^"]+)"/.exec(typeof r.call === 'string' ? r.call : '')
+    return (r.kind || '?') + ':' + (m !== null ? m[1] : '?')
+  })
+}
+
+module.exports = {install, ready, find, answerTargets}
 
 if (require.main === module) {
   const args = process.argv.slice(2)
@@ -190,7 +205,7 @@ if (require.main === module) {
     .flatMap(e => e.isDirectory() ? traces(path.join(p, e.name)) : e.name === 'trace.jsonl' ? [path.join(p, e.name)] : [])
   const cases = args.slice(check + 1).filter(a => a !== args[at + 1] && a !== '--phone-files').flatMap(traces)
     .flatMap(f => fs.readFileSync(f, 'utf8').split('\n').filter(l => l.includes('"event":"lookup"')).map(l => JSON.parse(l)))
-  const targets = text => (text.match(/"target"\s*:\s*"([^"]+)"/g) || []).map(m => m.replace(/.*"([^"]+)"$/, '$1'))
+  const targets = text => answerTargets(text)
   ;(async () => {
     console.log('ready', JSON.stringify(await ready()))
     // The phone embeds on ARM and the host on x86: near-tied scores can swap places, so besides identical text the

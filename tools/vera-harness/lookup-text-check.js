@@ -57,4 +57,13 @@ assert.equal(lookupText('not json', ''), 'find_sdk_function:\nnot json')
 const failed = JSON.stringify({error: 'The phone\'s functions cannot be searched right now (the search model did not load).'})
 assert.equal(lookupText(failed, failed), 'find_sdk_function:\n' + failed + '\nfind_intent_function:\n' + failed)
 
+// host-lookup.js --check compares what the answers name: an SDK result's target, an intent result's address.
+const {answerTargets} = require('./host-lookup')
+const intentAnswer = names => JSON.stringify({results: names.map(n => ({kind: 'raw', description: n, call: 'sdk.call("com.example/entry/A/' + n + '", [], "onAnswer", "foreground")'}))})
+assert.deepEqual(answerTargets(intentAnswer(['Open', 'Close'])), ['raw:com.example/entry/A/Open', 'raw:com.example/entry/A/Close'])
+assert.notDeepEqual(answerTargets(intentAnswer(['Open', 'Close'])), answerTargets(intentAnswer(['Close', 'Send'])), 'different rankings differ')
+assert.deepEqual(answerTargets(JSON.stringify({results: [{target: 'Kit.camera.setTorchMode'}]})), ['Kit.camera.setTorchMode'])
+assert.deepEqual(answerTargets(''), [])
+assert.deepEqual(answerTargets(JSON.stringify({error: 'unavailable'})), [])
+
 console.log('lookup-text-check: ok')

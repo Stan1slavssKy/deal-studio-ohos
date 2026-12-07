@@ -32,6 +32,7 @@ function fixture(options = {}) {
     './VeraIntentEmbeddingCache':{async loadIntentEmbeddings(_dir,_mgr,say){assert(events.includes('registry-done'));say('Preparing the phone\'s actions for search: 0 of 2');events.push('intent-vectors')}},
      ...options.dependencies
   }
+  for (const name of options.real || []) delete stubs[name]  // the module itself, not its stand-in
   function load(name){
     if(cache.has(name))return cache.get(name).exports
     const file=path.join(base,name+'.ets'), source=fs.readFileSync(file,'utf8'), mod={exports:{}};cache.set(name,mod)
@@ -138,6 +139,50 @@ async function test(name,fn){try{const observed=await fn();checks.push({name,sta
    f.state.indexFails=false
    assert.equal(await sdk.loadSdkIndex({}),1);assert.equal(await registry.loadRegistry(),0);await discovery.loadDiscovery('/test',{})
    return f.events
+ })
+ await test('A failed preparation is tried again only after every loader has finished',async()=>{
+   let sdkCalls=0, intentRuns=0, intentActive=0, maxActive=0, releaseIntent
+   const held=new Promise(resolve=>{releaseIntent=resolve})
+   const f=fixture({dependencies:{
+     './VeraSdkEmbeddingCache':{async loadSdkEmbeddings(){if(sdkCalls++===0)throw Error('sdk vectors unreadable')}},
+     './VeraIntentEmbeddingCache':{async loadIntentEmbeddings(){intentRuns++;intentActive++;maxActive=Math.max(maxActive,intentActive);if(intentRuns===1)await held;intentActive--}}}})
+   const service=f.load('VeraCapabilities');service.ensureCapabilities(f.context)
+   let failed=false;const first=service.searchReady().catch(e=>{failed=true;return e})
+   for(let i=0;i<10;i++)await pause()
+   assert.equal(failed,false,'the failure waits for the registry embedding still running')
+   const joined=service.searchReady().catch(e=>e);for(let i=0;i<5;i++)await pause()
+   assert.equal(intentRuns,1,'a search meanwhile joins the attempt in flight')
+   releaseIntent();assert.match((await first).message,/sdk vectors/);assert.match((await joined).message,/sdk vectors/)
+   await service.searchReady();assert.equal(intentRuns,2);assert.equal(maxActive,1,'never two registry embeddings at once')
+   return {sdkCalls,intentRuns,maxActive}
+ })
+ await test('A closed screen stops waiting for the search to work',async()=>{
+   const f=fixture({stub:true}), service=f.load('VeraCapabilities'), {OperationController}=f.load('OperationCancellation')
+   await service.ensureCapabilities(f.context);await assert.rejects(service.searchReady(),/llama/)
+   const pages=[0,1,2,3,4].map(()=>{const life=new OperationController();return {life,wait:service.searchSucceeded(life)}})
+   for(const page of pages)page.life.cancel()
+   assert.deepEqual(await Promise.all(pages.map(page=>page.wait)),[false,false,false,false,false])
+   const gone=new OperationController();gone.cancel();assert.equal(await service.searchSucceeded(gone),false)
+   const g=fixture({indexFails:true}), later=g.load('VeraCapabilities'), life=new (g.load('OperationCancellation').OperationController)()
+   await later.ensureCapabilities(g.context);await assert.rejects(later.searchReady(),/unavailable/)
+   const waiting=later.searchSucceeded(life);g.state.indexFails=false;await later.searchReady()
+   assert.equal(await waiting,true);assert.equal(life.callbacks.length,0,'a wait that ended leaves no cancel callback');return {}
+ })
+ await test('Intent vectors that cannot be saved are still searched',async()=>{
+   const fnv=s=>{let h=0x811c9dc5;for(const c of s){h=(h^c.charCodeAt(0))>>>0;h=Math.imul(h,0x01000193)>>>0}return h}
+   let writes=0, embedded=0
+   const entry={kind:'raw',name:'com.example/entry/A/SetThing',summaryKey:'com.example/SetThing',label:'SetThing',summary:'Sets the thing',description:'',domain:'',callHint:''}
+   const f=fixture({real:['./VeraIntentEmbeddingCache'],dependencies:{
+     '@kit.CoreFileKit':{fileIo:{OpenMode:{CREATE:1,WRITE_ONLY:2,TRUNC:4},readTextSync(){throw Error('absent')},openSync(){writes++;throw Error('ENOSPC: no space left on device')},writeSync(){},closeSync(){}}},
+     './VeraIntentIndex':{allEntries:()=>[entry],celiaEntryIfInstalled:()=>null},
+     './VeraEmbeddings':{MODEL_FILE:'model.gguf',async embedBatch(texts){embedded+=texts.length;return texts.map(()=>[1,0])},async embedOne(){return [1,0]}},
+     './VeraCeliaIntentEmbeddingCache':{scoreCeliaCorpus:()=>[]},
+     './LlamaEngine':{async loadRawfileText(){return JSON.stringify({dimension:2,modelHash:fnv('model.gguf'),vectors:{}})}}}})
+   const cache=f.load('VeraIntentEmbeddingCache')
+   await cache.loadIntentEmbeddings('/test',{},()=>{})
+   assert.deepEqual({writes,embedded},{writes:1,embedded:1})
+   const found=await cache.findIntentFunctionByEmbedding('set the thing',8)
+   assert.deepEqual(found.map(e=>e.label),['SetThing'],'the vectors in memory are used');return {writes,embedded}
  })
  await test('Generate and renderer use the shared contracts',async()=>{
    const page=fs.readFileSync(path.join(root,'entry/src/main/ets/pages/GeneratePage.ets'),'utf8')

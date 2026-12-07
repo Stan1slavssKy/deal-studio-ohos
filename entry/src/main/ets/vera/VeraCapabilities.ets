@@ -61,6 +61,18 @@ async function downloadModel(context: common.Context): Promise<void> {
   fs.renameSync(part, path)  // over a cut-off file an earlier version left there
 }
 
+/**
+ * Waits for every loader, then fails with the first failure. Promise.all fails at the first one while the others go on,
+ * and the search tried again then would run a second loader beside one still writing the same state.
+ */
+async function allFinished(work: Promise<void>[]): Promise<void> {
+  let outcomes = await Promise.all(work.map((p: Promise<void>): Promise<Error | null> =>
+    p.then((): Error | null => null, (e: Error): Error | null => e)))
+  for (let e of outcomes) {
+    if (e !== null) { throw e }
+  }
+}
+
 async function prepare(context: common.Context): Promise<void> {
   let startedAt = Date.now()
   await loadDiscovery(context.filesDir, context.resourceManager)
@@ -71,7 +83,7 @@ async function prepare(context: common.Context): Promise<void> {
   if (!await loadEmbeddingModel(context.filesDir)) {
     throw new Error('the search model did not load')
   }
-  await Promise.all([
+  await allFinished([
     loadSdkEmbeddings(context.resourceManager),
     loadCeliaIntentEmbeddings(context.resourceManager),
     loadIntentEmbeddings(context.filesDir, context.resourceManager, say)
@@ -148,10 +160,25 @@ export async function searchReady(onStatus?: SearchStatusListener, cancellation?
 }
 
 /**
- * Resolves once a preparation has worked, however many failed before it; never rejects. It starts none itself: a failed
- * one is tried again by the next search.
+ * Resolves true once a preparation has worked, however many failed before it, and false when `cancellation` comes
+ * first: the wait is then dropped, so a screen that closed is not kept waiting for a success that may never come (a
+ * stub build). Never rejects. It starts none itself: a failed one is tried again by the next search.
  */
-export function searchSucceeded(): Promise<void> {
-  if (ready) { return Promise.resolve() }
-  return new Promise<void>((resolve) => { onReady.push(resolve) })
+export function searchSucceeded(cancellation?: OperationCancellation): Promise<boolean> {
+  if (ready) { return Promise.resolve(true) }
+  if (cancellation !== undefined && cancellation.isCancelled()) { return Promise.resolve(false) }
+  return new Promise<boolean>((resolve) => {
+    let unregister: () => void = (): void => {}
+    let waiter = (): void => {
+      unregister()
+      resolve(true)
+    }
+    onReady.push(waiter)
+    if (cancellation !== undefined) {
+      unregister = cancellation.onCancel((): void => {
+        onReady = onReady.filter((w: () => void): boolean => w !== waiter)
+        resolve(false)
+      })
+    }
+  })
 }
