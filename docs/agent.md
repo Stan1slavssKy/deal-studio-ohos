@@ -271,8 +271,8 @@ Host check: `tools/vera-harness/surface-edit-check.js` (mocked model).
    hole that follows writes it or reports it. The plan's own questions to the person are part of every "did the request
    ask for this" question to Jev (inputs, figures, fields and items of "other" alike).
 5. **Section hole.** One section is written for the open slots (`writeHole`, `writeSection`):
-   - for every need the app's own lookups run first (in parallel; the plan's `phone` flag no longer decides whether to look) (`find_intent_function`, keyword and embedding rankings
-     together; `find_sdk_function`), and the section may call only targets they returned -- every `sdk.call` target is
+   - for every need the app's own lookups run first (in parallel; the plan's `phone` flag no longer decides whether to look) (`find_sdk_function`, then
+     `find_intent_function`, both by embeddings; `lookupText` in `agent/AgentHost.ets` fits whole records of each), and the section may call only targets they returned -- every `sdk.call` target is
      checked before serving;
    - it is compiled and run once with every handler tapped; failures are quoted back for a repair, at most twice;
    - Jev reads it against each need; a need it reads as not done is asked for again;

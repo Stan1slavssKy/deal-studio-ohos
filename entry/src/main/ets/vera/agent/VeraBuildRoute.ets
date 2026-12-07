@@ -14,6 +14,7 @@
  */
 
 import { AgentHost, checkAgent, agentCancellation } from './AgentHost'
+import { isModelUnreachable } from '../ModelUnreachable'
 import { AgentRequest, AgentResult, runAgent } from './VeraAgent'
 import { writeHole } from './AgentHole'
 import { assemblePlan, ScreenPlan } from '../ScreenPlan'
@@ -179,6 +180,15 @@ export async function buildScreen(request: RouteRequest, host: AgentHost): Promi
         result = await runAgent(request.agent!, host)
       } catch (e) {
         if ((e as Error).name === 'OperationCancelledError') { throw (e as Error) }
+        if (isModelUnreachable(e as Error)) {
+          // The model the plan is asked of did not answer: the whole screen needs it too, so nothing else is tried.
+          result = new AgentResult()
+          result.note = (e as Error).message
+          outcome.agent = result
+          outcome.kind = OUTCOME_NOT_BUILT
+          outcome.reason = (e as Error).message
+          return outcome
+        }
         result = new AgentResult()
         result.note = 'agent failed: ' + ((e as Error).message ?? String(e))
         console.error('VERA-AGENT failed: ' + ((e as Error).stack ?? String(e)))
@@ -199,6 +209,18 @@ export async function buildScreen(request: RouteRequest, host: AgentHost): Promi
       let cancelled = new RouteOutcome()
       cancelled.kind = OUTCOME_CANCELLED
       return cancelled
+    }
+    if (isModelUnreachable(e as Error)) {
+      // The model did not answer outside the agent (whether this is a game, briefSurface; the whole screen): nothing else needs
+      // it less, so the screen is not built and the reason is said.
+      if (outcome.agent === null) {
+        let result = new AgentResult()
+        result.note = (e as Error).message
+        outcome.agent = result
+      }
+      outcome.kind = OUTCOME_NOT_BUILT
+      outcome.reason = (e as Error).message
+      return outcome
     }
     throw (e as Error)
   }

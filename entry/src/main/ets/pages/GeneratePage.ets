@@ -19,7 +19,7 @@ import { applyRepair, repairPrompt } from '../vera/VeraRepair'
 import { smokeRun } from '../vera/VeraSmoke'
 import { appRefinementNote, refinementKept, removedAppScreens, smokeRefinement, sourceScreenIds } from '../vera/VeraAppRefine'
 import { logMark, logStep, initTrace, trace, traceCompile } from '../vera/VeraTiming'
-import { deepseek, DEEPSEEK_GENERATION_MAX_TOKENS, SideCall } from '../vera/DeepSeekEngine'
+import { deepseek, DEEPSEEK_GENERATION_MAX_TOKENS, SideCall, GenerateProgress } from '../vera/DeepSeekEngine'
 import { OperationController, throwIfCancelled } from '../vera/OperationCancellation'
 import { VeraPreview, VeraPreviewController } from '../components/VeraPreview'
 import { settings, MODE_DEEPSEEK, MODE_SERVER, MODE_LOCAL } from '../vera/SettingsStore'
@@ -31,11 +31,9 @@ import { describeCatalogForPrompt } from '../vera/VeraUiCatalog'
 import { ensureUiEmbeddings } from '../vera/VeraUiIndex'
 import { setRequestIndexText } from '../vera/LocalSignatures'
 import { LOCAL_MODEL } from '../vera/LocalModelConfig'
-import { ensureCapabilities, prepareCapabilityEmbeddings } from '../vera/VeraCapabilities'
+import { ensureCapabilities, searchReady, searchSucceeded } from '../vera/VeraCapabilities'
 import { loadCatalogFile } from '../vera/VeraCatalogFile'
 import { modelSupportNote } from '../vera/VeraEmbeddings'
-import { ensureSdkEmbeddings } from '../vera/VeraSdkEmbeddingCache'
-import { ensureIntentEmbeddings } from '../vera/VeraIntentEmbeddingCache'
 import { RunLogRecord, appendRunLog } from '../vera/VeraRunLog'
 import { benchmarkRequested, runSearchBenchmark } from '../vera/VeraSearchBenchmark'
 import { sdkSearchRequested, runSdkSearchProbe } from '../vera/VeraSdkProbe'
@@ -62,7 +60,7 @@ import { projectIconResource } from '../vera/ProjectIcons'
 import { suggestAppName, suggestAppIcon } from '../vera/AppName'
 import { app, PrimaryButton, TonalButton, QuietButton } from '../components/AppStyle'
 import { MetricCard, MetricTile, MetricChip, MetricLine } from '../components/MetricCard'
-import { buildScreen, RouteRequest, RouteOutcome, OUTCOME_AGENT, OUTCOME_CANCELLED } from '../vera/agent/VeraBuildRoute'
+import { buildScreen, RouteRequest, RouteOutcome, OUTCOME_AGENT, OUTCOME_CANCELLED, OUTCOME_NOT_BUILT } from '../vera/agent/VeraBuildRoute'
 import { templateSelectEnabled } from '../vera/VeraTemplateSelectFlag'
 import { ToolCall, ToolTotal, toolCalls, resetToolLog, toolTotals, toolMs } from '../vera/ToolLog'
 import { ServiceNote, serviceNotes, resetServiceHealth, describeService, silent, serviceTrouble } from '../vera/ServiceHealth'
@@ -509,6 +507,8 @@ export struct GeneratePage {
   private genStartTime: number = 0
   private cancelRequested: boolean = false
   private activeOperation: OperationController = new OperationController()
+  /** Cancelled when the page goes, so its wait for the search (ensureEmbeddingsReady) does not outlive it. */
+  private pageLife: OperationController = new OperationController()
   // The server request is the only GeneratePage operation whose transport is
   // owned directly by this page; retain its destroy function so Stop and page
   // disposal can interrupt the in-flight HTTP request, not only ignore its result.
@@ -952,6 +952,7 @@ export struct GeneratePage {
 
   aboutToDisappear(): void {
     this.disposed = true
+    this.pageLife.cancel()
     this.snapshotRequestId++
     this.snapshotting = false
     if (this.readyNoteTimer >= 0) {
@@ -1233,22 +1234,26 @@ export struct GeneratePage {
     }
   }
 
-  /** Preserve UI preparation and evaluation hooks after shared capability preparation. */
+  /**
+   * The component index and the development hooks, once the search is ready (its model is theirs too). A preparation that
+   * failed is tried again by the next search (VeraCapabilities.begin); this then waits for the one that works, so the
+   * component index is built whenever the model comes.
+   */
   private async ensureEmbeddingsReady(): Promise<void> {
     let context = this.hostContext()
-    let filesDir = context.filesDir
-    await prepareCapabilityEmbeddings(context)
-    let sdkPromise = ensureSdkEmbeddings(filesDir, context.resourceManager)
-    let intentPromise = ensureIntentEmbeddings(filesDir, context.resourceManager)
-    let uiPromise = ensureUiEmbeddings(filesDir)
+    try {
+      await searchReady()
+    } catch (e) {
+      console.warn('VERA-CAPABILITIES ' + (e as Error).message)
+      if (!await searchSucceeded(this.pageLife)) { return }  // the page went first
+    }
+    if (this.disposed) { return }
+    let uiPromise = ensureUiEmbeddings(context.filesDir)
     if (benchmarkRequested()) {
-      await sdkPromise
-      await intentPromise
       await runSearchBenchmark()
     }
     let search = sdkSearchRequested()
     if (search !== null) {
-      await sdkPromise
       await runSdkSearchProbe(search)
     }
     if (uiEvalRequested()) {
@@ -1260,7 +1265,6 @@ export struct GeneratePage {
       await runUiAb(context.resourceManager)
     }
     if (sdkEvalRequested()) {
-      await sdkPromise
       await runSdkEval(context.resourceManager)
     }
   }
@@ -1352,7 +1356,16 @@ export struct GeneratePage {
     // A screen that shows a figure of the real world as it is now is built like any other: the plan names it a live figure and
     // the live_figure section fetches it (LiveBlock.ets).
     if (route.agent !== null) {
-      this.tryRoute(this.prompt.trim(), route, operation)
+      let run = this.runId
+      this.tryRoute(this.prompt.trim(), route, operation).catch((e: Error): void => {
+        // Past the route (showing what it built): the run still ends, so the screen is not left generating.
+        console.error('VERA-ROUTE showing the outcome failed: ' + (e.stack ?? String(e)))
+        if (run !== this.runId || operation.isCancelled()) { return }
+        this.generating = false
+        this.status = 'Not built: ' + (e.message ?? String(e))
+        this.traceEnd('not built: ' + (e.message ?? String(e)))
+        this.finishMetrics(run)
+      })
       return
     }
     this.startAttemptOne(this.prompt.trim(), operation)
@@ -1374,7 +1387,11 @@ export struct GeneratePage {
       outcome = await this.metricWork(run, (): Promise<RouteOutcome> => buildScreen(route, host))
     } catch (e) {
       if (run !== this.runId || operation.isCancelled()) { return }
-      throw (e as Error)
+      // A fault the route did not turn into an outcome: the run ends not built, with why, instead of staying on its status line.
+      console.error('VERA-ROUTE failed: ' + ((e as Error).stack ?? String(e)))
+      outcome = new RouteOutcome()
+      outcome.kind = OUTCOME_NOT_BUILT
+      outcome.reason = (e as Error).message ?? String(e)
     }
     if (run !== this.runId || operation.isCancelled()) { return }
     if (outcome.kind === OUTCOME_CANCELLED) {
@@ -1661,7 +1678,23 @@ export struct GeneratePage {
       if (run !== this.runId || this.cancelRequested || operation.isCancelled()) { return new GenerateResult() }
       deepseek.setThinking(true)
       request.maxTokens = DEEPSEEK_GENERATION_MAX_TOKENS
-      return deepseek.generate(request, onToken, undefined, operation)
+      // A tool waiting for the search to be ready (its model downloads on the first start) says so in the status line,
+      // and gives the line back when it is done.
+      let saved = false
+      let shownBefore = ''
+      let shownWaiting = ''
+      return deepseek.generate(request, onToken, (progress: GenerateProgress): void => {
+        if (run !== this.runId) { return }
+        if (progress.phase === 'search') {
+          if (!saved) { saved = true; shownBefore = this.status }
+          this.status = progress.waiting
+          shownWaiting = progress.waiting
+        } else if (saved) {
+          // Given back only if nothing else wrote the line meanwhile.
+          if (this.status === shownWaiting) { this.status = shownBefore }
+          saved = false
+        }
+      }, operation)
     }
     let unsubscribe = operation.onCancel((): void => { engine.stop() })
     try {

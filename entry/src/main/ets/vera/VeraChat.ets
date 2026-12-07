@@ -13,6 +13,7 @@
  */
 
 import { http } from '@kit.NetworkKit'
+import { isModelUnreachable } from './ModelUnreachable'
 import { util } from '@kit.ArkTS'
 import { GenerateRequest } from './LlamaEngine'
 import { compileVeraSource, CompileError } from './VeraCompiler'
@@ -441,14 +442,10 @@ export async function chatReply(history: ChatTurn[], onText: (soFar: string) => 
     let names: string[] = ['find_intent_function', 'find_sdk_function']
     let found = await Promise.all(names.map(async (name: string): Promise<string> => {
       let callStartedAt = Date.now()
-      let text = ''
-      try {
-        text = await discoveryToolResult(name, currentRequest, 0, false, cancellation)
-        throwIfCancelled(cancellation)
-      } catch (_e) {
-        throwIfCancelled(cancellation)
-        text = 'Discovery unavailable; the widget builder can check again.'
-      }
+      let text = await discoveryToolResult(name, currentRequest, 0, cancellation, (waiting: string): void => {
+        onStatus(waiting.length > 0 ? waiting : 'Thinking...')
+      }, 'Discovery unavailable; the widget builder can check again.')
+      throwIfCancelled(cancellation)
       traceTool('chat-evidence', 0, name, currentRequest, callStartedAt, text)
       return text
     }))
@@ -517,15 +514,11 @@ export async function chatReply(history: ChatTurn[], onText: (soFar: string) => 
           if (typeof args['need'] === 'string') { need = args['need'] as string }
         } catch (_e) {}
         onStatus('Checking phone capabilities: ' + need)
-        let result = ''
         let callStartedAt = Date.now()
-        try {
-          result = await discoveryToolResult(call.name, need, round, false, cancellation)
-          throwIfCancelled(cancellation)
-        } catch (_e) {
-          throwIfCancelled(cancellation)
-          result = 'Discovery unavailable. The widget builder can check again; do not infer that phone actions are unsupported.'
-        }
+        let result = await discoveryToolResult(call.name, need, round, cancellation, (waiting: string): void => {
+          onStatus(waiting.length > 0 ? waiting : 'Checking phone capabilities: ' + need)
+        }, 'Discovery unavailable. The widget builder can check again; do not infer that phone actions are unsupported.')
+        throwIfCancelled(cancellation)
         traceTool('chat', round, call.name, need, callStartedAt, result)
         console.info('VERA-CHAT discovery tool=' + call.name + ' round=' + round.toString())
         messages.push(toolResultMessage(call.id, result))
@@ -822,8 +815,17 @@ async function composeInto(context: WidgetBuildContext, result: MiniApp, onStatu
   throwIfCancelled(cancellation)
   let request = chatAgentRequest(context)
   if (request === null) { return false }
-  let agent = await runAgent(request, appAgentHost(onStatus, onPreview,
-    (): boolean => isCancelled(cancellation), language, '', cancellation))
+  let agent: AgentResult
+  try {
+    agent = await runAgent(request, appAgentHost(onStatus, onPreview,
+      (): boolean => isCancelled(cancellation), language, '', cancellation))
+  } catch (e) {
+    throwIfCancelled(cancellation)
+    if (!isModelUnreachable(e as Error)) { throw (e as Error) }
+    // The model did not answer the plan: generating the widget instead would ask it again, so the widget fails with why.
+    result.error = (e as Error).message
+    return true
+  }
   throwIfCancelled(cancellation)
   return recordChatAgent(agent, context, result)
 }

@@ -60,7 +60,7 @@ function generate() {
     baseError: '', refinePrompt: 'change', carriedState: 'old', liveState: 'callback-state',
     compositionJson: '', makeWidget: false, mode: 'cloud', draft: 'change', chipLabel: '', rewriting: false,
     runOnOpen: false, fullscreen: false, readyNote: false, readyNoteTimer: -1, status: 'Ready',
-    activeOperation: {cancel() {}, isCancelled: () => false}, keyboardWindow: null,
+    activeOperation: {cancel() {}, isCancelled: () => false}, pageLife: {cancel() {}}, keyboardWindow: null,
     prepareRequest() {}, beginOperation() { return this.activeOperation }, resetRunMetrics() {}, startRun() {},
     startAttemptOne() { calls.model++; calls.compile++ }, finishMetrics() {}, settleQuestion() {}, scrollDown() {},
     genStartTime: Date.now(), acceptRequest() {}, closeRun() {}

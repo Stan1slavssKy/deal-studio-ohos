@@ -32,8 +32,14 @@ One more thing is not in this repo and is not checked by that command:
 **llama.cpp**, under `entry/src/main/cpp/llama.cpp` (git-ignored). Fetch the commit
 pinned in `entry/src/main/cpp/CMakeLists.txt` -- the exact commands are in the
 comment at its top. Without it the build still succeeds but produces a stub with
-no model support: embedding search for SDK functions and intents falls back to
-keywords, and the Generate and Chat screens say so in their status line. After
+no model support: the phone's functions (SDK and intents) cannot be searched --
+there is no keyword search to fall back on -- and the Generate and Chat screens
+say so in their status line. A search that cannot answer (this, a model download
+that failed, an index not read) does not stop a generation: the tool tells the
+model why, and the Metrics tab shows the call and the "Phone search" service as
+failed, with the reason; the next search tries again. A build that is not system-signed
+cannot read the phone's intents: `find_intent_function` says so, `find_sdk_function` still
+searches. After
 fetching it, delete `entry/.cxx` once so CMake sees it.
 
 Physics is the same kind of thing: **Jolt** (v5.6.0) under `entry/src/main/cpp/JoltPhysics` (git-ignored),
@@ -146,15 +152,14 @@ JevProxy still asks the cloud (it reads logprobs), Jev and Exa are not model cal
 
 What the local model is sent differs from the cloud's on the way out, and only there (the cloud's requests do not change):
 the signatures it may need, by past requests like this one (`LocalSignatures.ets`, `rawfile/local-requests.json`, the same
-index as vera-tuning's `data/v2/request-index.json`); the required parameters in the call hints of the phone functions
-found (`LocalCallHints.ets`); programs to edit or repair collapsed, with `__PASSTHROUGH__` for the fields a handler keeps
+index as vera-tuning's `data/v2/request-index.json`); programs to edit or repair collapsed, with `__PASSTHROUGH__` for the fields a handler keeps
 (`LocalPassthrough.ets`, filled out before they are checked or kept). vera-tuning's examples are rendered by this same code,
 for the model trained on `data/v2`: they apply only to a model with `requestsV2` (`LocalRequest.ets`), which VERA v2 has
 and the earlier epoch2, trained on the requests without them, did not; `local-model-check.js` holds its `requestIndex` to
 `local-requests.json`'s version. LoRA adapters (`adapterFor`): `refine` answers a change, `repair` a quoted failure, the
 model alone the rest; `adapter=` in the `VERA-LOCAL` line says which. Changing the adapter drops the kept prompt. The whole
 program written again after failed edits is offered only by a model with `rewrites` (none yet). Checks:
-`local-signatures-check.js`, `local-call-hints-check.js`, `local-passthrough-check.js`,
+`local-signatures-check.js`, `local-passthrough-check.js`,
 `tools/vera-harness/qwen-template-check.js` (with `VERA_TUNING_DIR=~/work/vera/vera-tuning` it renders the held-out
 splits through transformers too and needs the same bytes), `local-model-check.js`, and the native side on the host
 against a real GGUF: `cmake -S tools/llama-chat-test -B /tmp/llama-chat-test-build && cmake --build
@@ -246,7 +251,7 @@ minute-long generations does not converge — that mistake has been made here.
 | `entry/src/main/ets/vera/VeraIcons.ets` | sixteen icons as path data, normalised to one optical size |
 | `entry/src/main/resources/rawfile/vera-skill.txt` | the prompt, with `{{UI_CATALOG}}` spliced in |
 | `docs/demo-prompts.md` | the prompts this is demonstrated with, and what to check in the output |
-| `docs/prompts/intent-coverage.md` | 59 prompts that between them reach 596 of the 640 intents this phone has, each with the addresses it should pull in and a table to record what the phone actually did. `tools/prompt-coverage.py` checks it against the pulled `insight_intent.db` on the host — run that before editing a prompt, because the wording is what decides which addresses the model is shown |
+| `docs/prompts/intent-coverage.md` | 59 prompts that between them reach 596 of the 640 intents this phone has, each with the addresses it should pull in and a table to record what the phone actually did. Its notes on wording measure the keyword selection that has been removed; intents are found by embeddings now |
 | `docs/prompts/block-composition.md` | prompts for the composed blocks (record_log and the readers that take their data from its ports), the layout and blocks each should give, and a column for what the phone did. Blocks, ports, layouts, holes and the composition record are in `VeraTemplates.ets`, `VeraLayouts.ets`, `VeraHoles.ets`, `VeraComposition.ets`; host checks are `tools/vera-harness/{ledger,itinerary,timer,reminders,composition,hole,port-bind,section-pick,verify}-check.js` |
 | `docs/agent.md` | how a new screen is built now: the route (`vera/agent/VeraBuildRoute.ets`: the agent, then the whole screen as one hole), the agent (`vera/agent/VeraAgent.ets`, which draws the plan of needs the model writes knowing neither parts nor catalogue, `NeedsPlan.ets`, then chooses the composer's parts and the catalogue's sections for each need, `NeedsChoose.ets`, `chooseSections` in `VeraCompose.ets`, `agent/AgentAlign.ets`), the plan format (`vera/ScreenPlan.ets`), holes the model writes (`vera/agent/AgentHole.ets`, `AgentCustom.ets`), the terms, the measured results and the switches. Host checks `tools/vera-harness/{agent,plan,parts,compose,merge,needs-plan,needs-choose,length-feeders}-check.js` (they need `VERA_TYPESCRIPT_PATH`); live runs `tools/vera-harness/agent-run.js` |
 | `docs/prompts/needs-plan-25.md` | 25 fixed short prompts and the first phone run of the old path against the plan of needs, with a verdict for each. The list is fixed: do not reword or add to it after a run, and do not tune a threshold on it |
