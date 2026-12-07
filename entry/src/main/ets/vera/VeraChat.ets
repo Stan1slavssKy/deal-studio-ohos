@@ -13,6 +13,7 @@
  */
 
 import { http } from '@kit.NetworkKit'
+import { isModelUnreachable } from './ModelUnreachable'
 import { util } from '@kit.ArkTS'
 import { GenerateRequest } from './LlamaEngine'
 import { compileVeraSource, CompileError } from './VeraCompiler'
@@ -814,8 +815,17 @@ async function composeInto(context: WidgetBuildContext, result: MiniApp, onStatu
   throwIfCancelled(cancellation)
   let request = chatAgentRequest(context)
   if (request === null) { return false }
-  let agent = await runAgent(request, appAgentHost(onStatus, onPreview,
-    (): boolean => isCancelled(cancellation), language, '', cancellation))
+  let agent: AgentResult
+  try {
+    agent = await runAgent(request, appAgentHost(onStatus, onPreview,
+      (): boolean => isCancelled(cancellation), language, '', cancellation))
+  } catch (e) {
+    throwIfCancelled(cancellation)
+    if (!isModelUnreachable(e as Error)) { throw (e as Error) }
+    // The model did not answer the plan: generating the widget instead would ask it again, so the widget fails with why.
+    result.error = (e as Error).message
+    return true
+  }
   throwIfCancelled(cancellation)
   return recordChatAgent(agent, context, result)
 }

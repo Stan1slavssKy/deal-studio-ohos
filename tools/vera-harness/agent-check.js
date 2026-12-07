@@ -364,6 +364,27 @@ const request = (prompt, widget = false) => Object.assign(new AgentRequest(), {p
     assert.equal(o.kind, route.OUTCOME_NOT_BUILT)
     assert.match(o.reason, /^agent: /)
   }
+  // The model did not answer the plan at all (no network): not a plan to ask for again, and no whole screen after it, which
+  // would ask the same model; the screen is not built, with what the request failed with.
+  {
+    const {modelUnreachableError} = loadVera('ModelUnreachable')
+    const {host} = replayHost('tip')
+    let plans = 0, codes = 0
+    host.askPlan = async () => { plans++; throw modelUnreachableError('DeepSeek request failed: Failed to resolve the host name') }
+    host.askCode = async () => { codes++; return '' }
+    const o = await route.buildScreen(routeRequest('tip calculator'), host)
+    assert.equal(o.kind, route.OUTCOME_NOT_BUILT)
+    assert.equal(o.reason, 'DeepSeek request failed: Failed to resolve the host name')
+    assert.equal(plans, 1, 'asked once, not three times')
+    assert.equal(codes, 0, 'the whole screen is not tried')
+    // An answer that cannot be used is still asked for again, with what was wrong.
+    const asks = []
+    const {host: unusable} = replayHost('tip')
+    unusable.askPlan = async (system, user) => { asks.push(user); return 'nope' }
+    await route.buildScreen(routeRequest('tip calculator'), unusable)
+    assert.equal(asks.length, 3)
+    assert.match(asks[1], /The last answer could not be used/)
+  }
   {
     const {deepseek} = loadVera('DeepSeekEngine')
     const {settings} = loadVera('SettingsStore')

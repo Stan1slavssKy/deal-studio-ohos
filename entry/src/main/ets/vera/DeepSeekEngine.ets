@@ -36,6 +36,7 @@
  */
 
 import { http } from '@kit.NetworkKit'
+import { modelUnreachableError } from './ModelUnreachable'
 import { util } from '@kit.ArkTS'
 import { GenerateRequest, GenerateResult, TokenCallback } from './LlamaEngine'
 import { settings } from './SettingsStore'
@@ -934,7 +935,8 @@ export class DeepSeekEngine {
       throwIfCancelled(this.operationCancellation)
       console.warn('VERA-COMPOSE sketch failed: ' + (e as Error).message)
       this.recordSideCall(thinking ? 'Plan of needs, thinking' : 'Plan of needs', startedAt, null)
-      return null
+      // The request itself failed (streamOnce throws only for that): not a plan that could not be used, which is asked for again.
+      throw modelUnreachableError((e as Error).message)
     } finally {
       this.thinking = savedThinking
       this.generating = false
