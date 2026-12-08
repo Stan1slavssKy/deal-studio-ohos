@@ -1,9 +1,11 @@
 /**
  * Intents checked by hand on a phone: their addresses, the parameters they
  * really read and the values those take, with the evidence in a comment on each
- * row. find_intent_function searches them first, alongside celia's index and
- * the phone's own registry (VeraIntentIndex.ets), and offers each as an
- * sdk.call with its real platform keys and values.
+ * row. find_intent_function searches them in one pool with celia's index and
+ * the phone's own registry (VeraIntentIndex.ets), ranked by similarity like the
+ * rest, and offers each as an sdk.call with its real platform keys and values.
+ * An intent a row covers is not offered again from celia or the registry, so
+ * the model cannot pick the unchecked copy without the row's fixed parameters.
  *
  * Why a hand-made table at all: most installed intents declare no parameter
  * contract anywhere machine-readable, the platform validates none, and a target
@@ -30,10 +32,15 @@ export class IntentParam {
   values: string[]
   /** Value translation on the way out ("work" -> the platform's own literal); empty map means identity. */
   valueMap: Map<string, string>
+  /**
+   * What to send when the program has nothing better: a field the target needs even then (GetSettingSeekBar answers
+   * 10010003 without an itemName). Written into the suggested call; '' when the field may be left out.
+   */
+  defaultValue: string
   constructor(name: string, kind: string, platformName: string, values: string[] = [],
-      valueMap: Map<string, string> = new Map<string, string>()) {
+      valueMap: Map<string, string> = new Map<string, string>(), defaultValue: string = '') {
     this.name = name; this.kind = kind; this.platformName = platformName
-    this.values = values; this.valueMap = valueMap
+    this.values = values; this.valueMap = valueMap; this.defaultValue = defaultValue
   }
 }
 
@@ -108,7 +115,8 @@ const DESTINATIONS: Map<string, string> = new Map<string, string>([
  * phone: on one test phone it gave 33 decorator intents and none of the
  * profile intents, Petal Maps' StartNavigate among them, so every navigation
  * search came back empty and the navigation widgets stopped working. A row here
- * is typed and was checked on a device; it ranks first when it fits.
+ * is typed and was checked on a device; it is offered in place of celia's or
+ * the registry's copy of the same intent.
  */
 export const INTENT_CATALOG: IntentSpec[] = [
   // Contract: the standard-intent catalogue (sceneType is a closed set there);

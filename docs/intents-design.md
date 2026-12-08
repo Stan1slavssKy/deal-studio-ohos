@@ -1,13 +1,17 @@
 # Intents: how VERA uses them, what can go wrong, how the model learns them
 
 > **Status (2026-12-08).** `VeraIntentCatalog.ets` is now only the table of
-> intents checked by hand on a phone; `find_intent_function` searches it first,
-> beside celia's index and the phone's registry (`VeraIntentIndex.ets`), and
-> offers each row as an `sdk.call`. The typed `std/intent` module, its
-> argument checks and the prompt section built from the catalogue
-> (`describeIntentsForPrompt`) are gone, as are the row fields only they read
-> (risk class, domain, title, result field). Sections 6-8 describe that older
-> design and are kept as its record.
+> intents checked by hand on a phone. `find_intent_function` searches it in
+> one pool with celia's index and the phone's registry (`VeraIntentIndex.ets`),
+> ranked by similarity alone, so a row has no priority of its own; an intent a
+> row covers is not offered again from celia or the registry. Each row comes
+> back as an `sdk.call` with its fixed parameters and defaults written in. The
+> typed `std/intent` module, its argument checks and the prompt section built
+> from the catalogue (`describeIntentsForPrompt`) are gone, as are the fields
+> only they read: on a row `paramsClass`, risk class, domain, `titleForUser`,
+> `verifiedVersion`, `resultField` and `resultMap`; on a parameter its
+> `summary`. Sections 6-8 describe that older design and are kept as its
+> record.
 
 A generated program reaches other apps through `sdk.call` (`std/sdk`) -- until
 a later commit retired it, this was `std/intent`'s own typed catalogue and its

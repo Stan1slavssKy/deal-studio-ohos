@@ -109,7 +109,7 @@ function parseRow(row: Record<string, Object>, problems: string[]): IntentSpec |
       }
       let kind = stringField(p, 'kind')
       params.push(new IntentParam(field, kind === 'int' ? 'int' : 'string', platformName,
-        stringList(p['values']), mapField(p, 'valueMap')))
+        stringList(p['values']), mapField(p, 'valueMap'), stringField(p, 'defaultValue')))
     }
   }
   return new IntentSpec(name, parts[0].trim(), parts[1].trim(),

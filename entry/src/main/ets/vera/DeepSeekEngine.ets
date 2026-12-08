@@ -15,7 +15,7 @@
  * is unused here and the output goes through extractVeraSource() in case the
  * model wraps the program in a markdown fence anyway.
  *
- * Two tools (docs/selector-design.md): find_sdk_function, an embedding
+ * Two tools: find_sdk_function, an embedding
  * search over interface_sdk-js (VeraSdkEmbeddingCache.ets); and
  * find_intent_function, an embedding search over the curated intent
  * catalogue, celia's intents and the device registry

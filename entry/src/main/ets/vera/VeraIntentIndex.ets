@@ -1,8 +1,9 @@
 /**
  * The pool find_intent_function searches (by embeddings, VeraIntentEmbeddingCache.ets): the catalogue of intents
  * checked by hand on a phone (VeraIntentCatalog), celia's entries this device has (VeraCeliaIntentIndex) and the rest of
- * the device registry (VeraIntentRegistry). Searched only when the model calls the tool, the same way find_sdk_function
- * is, so neither has a head start in the prompt (docs/selector-design.md).
+ * the device registry (VeraIntentRegistry), all ranked by similarity alone. Searched only when the model calls the tool,
+ * the same way find_sdk_function is, so neither has a head start in the prompt. An intent a catalogue row covers is not
+ * offered again from celia or the registry (catalogCovers).
  *
  * Every candidate is offered as sdk.call: std/intent is not a module a new program can import
  * (VeraCompiler.collectImports). A catalogue row's real address, mode, fixed parameters and probed platform values
@@ -88,6 +89,23 @@ function platformValue(p: IntentParam, programValue: string): string {
   return mapped !== undefined ? mapped as string : programValue
 }
 
+/**
+ * `text` as a Vera string literal, quotes included. A row from the phone's own file (VeraCatalogFile) may hold any text,
+ * and the model copies the call line as it is: an unescaped quote would be a line that does not compile.
+ */
+export function veraString(text: string): string {
+  let out = ''
+  for (let i = 0; i < text.length; i++) {
+    let ch = text.charAt(i)
+    if (ch === '\\') { out += '\\\\' }
+    else if (ch === '"') { out += '\\"' }
+    else if (ch === '\n') { out += '\\n' }
+    else if (ch === '\t') { out += '\\t' }
+    else { out += ch }
+  }
+  return '"' + out + '"'
+}
+
 function catalogEntry(spec: IntentSpec): IntentEntry {
   let e = new IntentEntry()
   e.kind = 'catalog'
@@ -97,20 +115,30 @@ function catalogEntry(spec: IntentSpec): IntentEntry {
   let fields: string[] = []
   let pairs: string[] = []
   // What the row always sends (itemName "bluetooth" on SetSettingSwitch) goes into the call as written: without it the
-  // target does not know what it is asked about and answers 10010003.
-  spec.fixed.forEach((value: string, key: string) => { pairs.push('"' + key + '", "' + value + '"') })
+  // target does not know what it is asked about and answers 10010003. Named in the description too, so a key the model
+  // sees in the call is not one it has no reason for and drops.
+  let fixedShown: string[] = []
+  spec.fixed.forEach((value: string, key: string) => {
+    pairs.push(veraString(key) + ', ' + veraString(value))
+    fixedShown.push(key + '=' + value)
+  })
   for (let p of spec.params) {
+    // A key the row fixes is sent once, with the fixed value: a second pair would override it.
+    if (spec.fixed.has(p.platformName)) { continue }
+    let suffix = p.defaultValue.length > 0 ? ', default ' + p.defaultValue : ''
     if (p.values.length > 0) {
       let shown: string[] = []
       for (let v of p.values) { shown.push(v + '=' + platformValue(p, v)) }
-      fields.push(p.platformName + ' (one of: ' + shown.join(' ') + ')')
+      fields.push(p.platformName + ' (one of: ' + shown.join(' ') + suffix + ')')
     } else {
-      fields.push(p.platformName + ' (' + p.kind + ')')
+      fields.push(p.platformName + ' (' + p.kind + suffix + ')')
     }
-    let example = p.values.length > 0 ? platformValue(p, p.values[0]) : ''
-    if (example.length > 0) { pairs.push('"' + p.platformName + '", "' + example + '"') }
+    // The default is what the target needs when the program has nothing else, so it is the example; else the first value.
+    let example = p.defaultValue.length > 0 ? p.defaultValue : (p.values.length > 0 ? platformValue(p, p.values[0]) : '')
+    if (example.length > 0) { pairs.push(veraString(p.platformName) + ', ' + veraString(example)) }
   }
-  e.description = spec.summary + (fields.length > 0 ? '. Platform fields: ' + fields.join(', ') : '')
+  e.description = spec.summary + (fields.length > 0 ? '. Platform fields: ' + fields.join(', ') : '') +
+    (fixedShown.length > 0 ? '. Always sent: ' + fixedShown.join(', ') : '')
   // 'launch' has no intent name and nothing to tell the target, so the target
   // is just bundle/module/ability -- three parts, not four. runRawIntent
   // (VeraIntents.ets) tells the two shapes apart the same way.
@@ -189,7 +217,8 @@ function registryIndex(): Map<string, RegistryEntry> {
  */
 export function celiaEntryIfInstalled(c: CeliaIntentEntry): IntentEntry | null {
   let reg = registryIndex().get(c.bundle + '/' + c.intentName)
-  if (reg === undefined || unreachableTarget(c.bundle) || ignoredIntent(c.bundle, c.intentName)) { return null }
+  if (reg === undefined || unreachableTarget(c.bundle) || ignoredIntent(c.bundle, c.intentName) ||
+      catalogCovers(c.bundle, c.intentName)) { return null }
   let e = new IntentEntry()
   e.kind = 'celia'
   e.name = reg.target
@@ -211,20 +240,44 @@ export function celiaEntryIfInstalled(c: CeliaIntentEntry): IntentEntry | null {
   return e
 }
 
+/** bundle/intentName of every catalogue row offered as an intent, and how many rows it was built from. */
+let coveredKeys: Set<string> = new Set<string>()
+let coveredFrom = -1
+
+/**
+ * True when a hand-checked catalogue row is offered for this intent (VeraIntentCatalog, file rows included). celia's
+ * copy and the registry's are then left out: next to the row they are the same call without its probed keys and fixed
+ * parameters, and a model that picks one makes up the itemName the row carries. 'launch' rows cover nothing -- they
+ * start the app and tell it nothing. Rebuilt when the catalogue grows (a file read after the first search).
+ */
+function catalogCovers(bundle: string, intentName: string): boolean {
+  if (coveredFrom !== INTENT_CATALOG.length) {
+    let keys: Set<string> = new Set<string>()
+    for (let spec of INTENT_CATALOG) {
+      if (spec.via === 'launch' || unreachableTarget(spec.bundle) || ignoredIntent(spec.bundle, spec.intentName)) { continue }
+      keys.add(spec.bundle + '/' + spec.intentName)
+    }
+    coveredKeys = keys
+    coveredFrom = INTENT_CATALOG.length
+  }
+  return coveredKeys.has(bundle + '/' + intentName)
+}
+
 /** The pool, built the first time it is asked for: after the registry, the summaries and celia's index are read. */
 let cachedEntries: IntentEntry[] | null = null
 
 /**
  * The pool find_intent_function searches (VeraIntentEmbeddingCache.ets).
  *
- * Three tiers, in trust order: the 7 hand-probed catalog rows; every celia
+ * Three tiers, in trust order, ranked together by similarity: the 7 hand-probed catalog rows (and any from the phone's
+ * file); every celia
  * entry the connected device actually has (real summary, real structured
  * parameters, from tools/build-celia-intent-index.py's ~680-entry static
  * corpus -- searched whole, filtered to this device only here, never
  * before); and the rest of the registry, whatever's installed that celia's
  * snapshot never named (about half of the intents on the phone it was
  * measured on). A bundle/intentName celia does cover never falls through to
- * the raw tier.
+ * the raw tier, and one a catalogue row covers comes from neither (catalogCovers).
  */
 export function allEntries(): IntentEntry[] {
   if (cachedEntries !== null) { return cachedEntries! }
@@ -242,7 +295,7 @@ export function allEntries(): IntentEntry[] {
   }
   for (let reg of registryEntries()) {
     if (!celiaMatched.has(reg.bundle + '/' + reg.intentName) && !unreachableTarget(reg.bundle) &&
-        !ignoredIntent(reg.bundle, reg.intentName)) { entries.push(rawEntry(reg)) }
+        !ignoredIntent(reg.bundle, reg.intentName) && !catalogCovers(reg.bundle, reg.intentName)) { entries.push(rawEntry(reg)) }
   }
   cachedEntries = entries
   return entries

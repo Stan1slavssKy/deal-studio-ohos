@@ -11,7 +11,7 @@
  * time. So a program never gets a typed sdk.* function the way it gets
  * intent.playMusicList: it gets an address found by search -- by embeddings,
  * VeraSdkEmbeddingCache.ets -- the same way intent.call's raw escape hatch
- * works (see docs/selector-design.md).
+ * works.
  */
 
 import { resourceManager } from '@kit.LocalizationKit'
