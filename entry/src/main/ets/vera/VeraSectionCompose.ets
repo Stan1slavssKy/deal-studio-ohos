@@ -1071,7 +1071,7 @@ function rawAnswers(body: string): string {
 
 /**
  * Live call. Never throws and never rejects -- a selector that cannot answer must not stop
- * generation, the rule JevSelector.ets follows too.
+ * generation.
  */
 /**
  * After a failed call, Jev is not asked again for a minute. A phone on a network the service refuses (HTTP 451 "not available in

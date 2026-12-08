@@ -5,7 +5,7 @@
  * calls watched working, values translated. This is the other thing -- the
  * phone's own list, all of it, checked by nobody. It exists so a generated
  * program can reach something the catalogue never described, through
- * intent.call, and the two are kept apart on purpose:
+ * sdk.call, and the two are kept apart on purpose:
  *
  *   the catalogue says "this works, and here is what to write"
  *   the registry says "this exists here, at this address"
@@ -38,8 +38,6 @@ export class RegistryEntry {
   bundle: string = ''
   /** 'background', 'foreground', or both separated by a space. */
   modes: string = ''
-  /** Our own grouping, from the bundle name; the platform's domain field is mostly empty. */
-  domain: string = ''
   /** Parameter names the app declares, if it declares any. Most declare none. */
   params: string[] = []
   /**
@@ -99,33 +97,6 @@ function describeSchemaProperty(name: string, required: boolean, schema: Record<
   let descVal = schema['description']
   let description = typeof descVal === 'string' ? descVal : ''
   return describeParamHint(name, kind, values, description, required)
-}
-
-/**
- * Which part of the phone a bundle belongs to.
- *
- * The platform has a domain field of its own and it is useless here: on this
- * device 394 of 747 intents call themselves ToolsDomain and 71 say nothing. So
- * the grouping is ours, by bundle name, and it only has to be good enough to
- * answer "does this request need that part of the phone".
- */
-const DOMAIN_RULES: string[][] = [
-  ['maps', 'maps|amap|navi|taxi'],
-  ['calendar', 'calendar'],
-  ['clock', 'clock|alarm'],
-  ['music', 'music|himovie|audio'],
-  ['notes', 'notepad|aidataservice|todo'],
-  ['photos', 'photos|gallery|camera|screenshot'],
-  ['messaging', 'meetime|mms|contacts|instantshare'],
-  ['money', 'payment|wallet|alipay'],
-  ['settings', 'settings|batterycare|communicationsetting|audioaccessorymanager|simcard'],
-]
-
-function domainOf(bundle: string): string {
-  for (let rule of DOMAIN_RULES) {
-    if (new RegExp(rule[1]).test(bundle)) { return rule[0] }
-  }
-  return 'system'
 }
 
 let cache: RegistryEntry[] = []
@@ -221,7 +192,6 @@ function flatten(info: insightIntentDriver.InsightIntentInfo): RegistryEntry | n
   if (ability.length === 0) { return null }
   entry.target = info.bundleName + '/' + info.moduleName + '/' + ability + '/' + info.intentName
   entry.modes = modes.join(' ')
-  entry.domain = domainOf(info.bundleName)
   let names: string[] = []
   let hints: string[] = []
   let needed: CallParam[] = []
@@ -282,14 +252,5 @@ function modeName(mode: number): string {
 /** How many intents were found, for the log and the status line. */
 export function registrySize(): number { return cache.length }
 
-/** Everything the phone has and we can call, for the selection step. */
+/** Everything the phone has and we can call: the pool VeraIntentIndex builds. */
 export function registryEntries(): RegistryEntry[] { return cache }
-
-/** Every domain the registry has anything in, for the questions Jev is asked. */
-export function registryDomains(): string[] {
-  let seen: string[] = []
-  for (let entry of cache) {
-    if (seen.indexOf(entry.domain) < 0) { seen.push(entry.domain) }
-  }
-  return seen
-}

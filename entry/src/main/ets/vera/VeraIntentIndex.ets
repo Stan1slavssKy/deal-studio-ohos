@@ -1,36 +1,14 @@
 /**
- * The pool find_intent_function searches (by embeddings, VeraIntentEmbeddingCache.ets): the curated catalogue
- * (VeraIntentCatalog, 7 rows, typed, probed on a phone), celia's entries this device has (VeraCeliaIntentIndex) and the
- * rest of the device registry (VeraIntentRegistry). Existed before this file as text spliced
- * into the prompt ahead of generation, chosen by JevSelector's two-stage
- * classifier (or its lexical fallback when Jev doesn't answer).
+ * The pool find_intent_function searches (by embeddings, VeraIntentEmbeddingCache.ets): the catalogue of intents
+ * checked by hand on a phone (VeraIntentCatalog), celia's entries this device has (VeraCeliaIntentIndex) and the rest of
+ * the device registry (VeraIntentRegistry). Searched only when the model calls the tool, the same way find_sdk_function
+ * is, so neither has a head start in the prompt (docs/selector-design.md).
  *
- * That pre-splicing is what broke the comparison with sdk.call: whatever
- * JevSelector picked (or its lexical tail found) was already sitting in the
- * prompt as ready text before the model started reasoning, so it won even
- * when the model also called find_sdk_function and got a correct answer for
- * the same request (docs/selector-design.md). Giving intents the same
- * mechanism sdk.call already uses -- one tool the model calls when it
- * decides it needs something, searched locally, no network, no pre-selection
- * -- means neither has a head start baked into how the prompt was built.
- *
- * JevSelector.ets and its network round trips are untouched and still
- * callable; nothing here deletes them. GeneratePage simply stops invoking
- * them in favour of this.
- *
- * Both a catalogue row and a raw registry hit are now offered as sdk.call,
- * never intent.call or a typed intent.<name>: std/intent is no longer a
- * module a new program can import at all (VeraCompiler.collectImports), so
- * sdk.call is the only way a program written from now on reaches an intent.
- * A catalogue row's real address, mode and probed platform values (including
- * any valueMap translation, e.g. "work" -> the platform's own literal) are
- * substituted directly into the suggested call, and 'launch' rows (nothing to
- * tell the target, e.g. opening the calendar app) come back as a three-part
- * target -- see runRawIntent in VeraIntents.ets for how the two target shapes
- * are told apart and run. std/intent is no longer registered by the compiler
- * at all (a separate, revertible commit), so a program saved before that
- * change keeps running from its existing bytecode but cannot be recompiled
- * (Refine) without reverting it.
+ * Every candidate is offered as sdk.call: std/intent is not a module a new program can import
+ * (VeraCompiler.collectImports). A catalogue row's real address, mode, fixed parameters and probed platform values
+ * (including any valueMap translation, e.g. "work" -> the platform's own literal) are written into the suggested call,
+ * and 'launch' rows (nothing to tell the target, e.g. opening the calendar app) come back as a three-part target -- see
+ * runRawIntent in VeraIntents.ets for how the two target shapes are told apart and run.
  */
 
 import { INTENT_CATALOG, IntentSpec, IntentParam, unreachableTarget, ignoredIntent } from './VeraIntentCatalog'
@@ -52,7 +30,6 @@ export class IntentEntry {
   kind: string = ''
   /** An internal identifier only -- never shown to the model. */
   name: string = ''
-  domain: string = ''
   description: string = ''
   /** A ready-to-copy sdk.call, so the model copies a working shape -- with
    * real platform values already substituted in -- rather than reconstructing
@@ -117,9 +94,11 @@ function catalogEntry(spec: IntentSpec): IntentEntry {
   e.name = spec.name
   e.label = spec.name
   e.summary = spec.summary
-  e.domain = spec.domain
   let fields: string[] = []
   let pairs: string[] = []
+  // What the row always sends (itemName "bluetooth" on SetSettingSwitch) goes into the call as written: without it the
+  // target does not know what it is asked about and answers 10010003.
+  spec.fixed.forEach((value: string, key: string) => { pairs.push('"' + key + '", "' + value + '"') })
   for (let p of spec.params) {
     if (p.values.length > 0) {
       let shown: string[] = []
@@ -158,7 +137,6 @@ function rawEntry(entry: RegistryEntry): IntentEntry {
   let e = new IntentEntry()
   e.kind = 'raw'
   e.name = entry.target
-  e.domain = entry.domain
   let summary = summaries.get(entry.bundle + '/' + entry.intentName)
   e.summary = summary !== undefined ? summary as string : ''
   e.summaryKey = entry.bundle + '/' + entry.intentName
@@ -215,7 +193,6 @@ export function celiaEntryIfInstalled(c: CeliaIntentEntry): IntentEntry | null {
   let e = new IntentEntry()
   e.kind = 'celia'
   e.name = reg.target
-  e.domain = reg.domain
   e.summary = c.description
   let bits: string[] = [c.description]
   if (c.paramHints.length > 0) { bits.push('parameters -- ' + c.paramHints.join('; ')) }

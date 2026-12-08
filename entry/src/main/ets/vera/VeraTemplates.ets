@@ -2154,8 +2154,8 @@ function onOpenedIDX(state: AppState, value: string): AppState {
 }
 
 /**
- * Phone actions as a list: each row is one sdk.call whose target, parameters and mode the host took from the phone's
- * intent registry (VeraIntentPanel.ets) -- the rows hole is never written by the model. params is "name\nvalue\n..."
+ * Phone actions as a list: each row is one sdk.call whose target, parameters and mode come from the phone's intent
+ * registry -- the rows hole is never written by the model. params is "name\nvalue\n..."
  * because a @jsonable field cannot hold a list of text; "{input}" in a value is replaced by the text box's value.
  */
 function intentPanelFragment(): FragmentSpec {

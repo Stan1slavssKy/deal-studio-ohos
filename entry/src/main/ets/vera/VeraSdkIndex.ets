@@ -73,8 +73,7 @@ let loading: Promise<number> | null = null
  * knows -- the check `intent.call` cannot make, because the intent registry
  * is read from the device at runtime and this index is a static artifact
  * built ahead of time. Fails open (true) while the index has not loaded: a
- * selector that cannot answer must not block a generation, the same rule
- * JevSelector follows for the intent side.
+ * selector that cannot answer must not block a generation.
  */
 export function isValidSdkTarget(target: string): boolean {
   if (cache.length === 0) { return true }
