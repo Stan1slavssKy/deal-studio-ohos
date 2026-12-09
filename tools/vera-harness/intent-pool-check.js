@@ -1,7 +1,8 @@
 // The pool find_intent_function searches (VeraIntentIndex.allEntries): the hand-checked catalogue, celia's entries the
 // phone has and the rest of the registry, ranked together by similarity. celia's or the registry's copy of an intent is
-// left out only when a catalogue row is the same call: no fixed parameters, the live target, a declared mode. A row for
-// one case of an intent (itemName "bluetooth") or at an address an update has moved is offered beside the live entry. A
+// left out only when a catalogue row is the same call: no fixed parameters and no defaults, every key the live entry
+// declares, the live target, a declared mode. A row for one case of an intent (itemName "bluetooth", fixed or by default),
+// one that leaves out a declared key, or one at an address an update has moved is offered beside the live entry. A
 // row's fixed parameters and defaults (through its valueMap) are written into its call, escaped, target and mode
 // included; an intent known to answer "ok" and ignore what it was sent (tier 'ignored') and an app that does nothing it
 // is asked (unreachableTarget) are never offered, from any tier. A key a row declares 'int' is sent as a number.
@@ -17,14 +18,16 @@ const reg = loadVera('VeraIntentRegistry')
 const celia = loadVera('VeraCeliaIntentIndex')
 const catalog = loadVera('VeraIntentCatalog')
 
-function entry(bundle, intentName, modes, moduleName = 'entry', ability = 'EntryAbility') {
+function entry(bundle, intentName, modes, moduleName = 'entry', ability = 'EntryAbility', params = []) {
   const e = new reg.RegistryEntry()
-  Object.assign(e, {target: bundle + '/' + moduleName + '/' + ability + '/' + intentName, bundle, intentName, modes})
+  Object.assign(e, {target: bundle + '/' + moduleName + '/' + ability + '/' + intentName, bundle, intentName, modes, params})
   return e
 }
 const SETTINGS = ['phone_settings', 'DefaultIntentBackgroundUiAbility']
 reg.registryEntries = () => [
-  entry('com.huawei.hmos.notepad', 'CreateNote', 'foreground'),
+  // Both declare their keys: a row that names only some of them does not stand in for the live entry.
+  entry('com.huawei.hmos.notepad', 'CreateNote', 'foreground', 'entry', 'EntryAbility', ['title', 'content']),
+  entry('com.huawei.hmos.notepad', 'EditNote', 'foreground', 'entry', 'EntryAbility', ['content']),
   entry('com.huawei.hmos.maps.app', 'StartNavigate', 'foreground'),
   entry('com.huawei.hmos.maps.app', 'ViewSearchPageLocal', 'foreground'),
   entry('com.huawei.hmos.clock', 'CreateTimer', 'background'),
@@ -59,6 +62,17 @@ catalog.INTENT_CATALOG.push(new catalog.IntentSpec('readVolume', 'com.huawei.hmo
   [new catalog.IntentParam('item', 'string', 'itemName', [], new Map(), 'media_volume'),
    new catalog.IntentParam('flag', 'string', 'switchFlag', ['0', '1'])],
   'reads the media volume', 'probed', 'background', 'intent', new Map([['switchFlag', '1'], ['note', 'say "hi"\\n']])))
+// The same slider with no fixed key, only a default: still one case of it, so it hides nothing.
+catalog.INTENT_CATALOG.push(new catalog.IntentSpec('mediaVolume', 'com.huawei.hmos.settings', ...SETTINGS,
+  'GetSettingSeekBar', [new catalog.IntentParam('item', 'string', 'itemName', [], new Map(), 'media_volume')],
+  'reads the media volume', 'probed', 'background', 'intent', new Map()))
+// A row that names one of CreateNote's two declared keys, and one that names EditNote's only key by a dotted path.
+catalog.INTENT_CATALOG.push(new catalog.IntentSpec('noteTitle', 'com.huawei.hmos.notepad', 'entry', 'EntryAbility',
+  'CreateNote', [new catalog.IntentParam('title', 'string', 'title', [])], 'creates a note with a title', 'probed',
+  'foreground', 'intent', new Map()))
+catalog.INTENT_CATALOG.push(new catalog.IntentSpec('noteEdit', 'com.huawei.hmos.notepad', 'entry', 'EntryAbility',
+  'EditNote', [new catalog.IntentParam('text', 'string', 'content.text', [])], 'changes the text of a note', 'probed',
+  'foreground', 'intent', new Map()))
 // A default that is a program-level word: the call and the description carry the platform's own literal.
 catalog.INTENT_CATALOG.push(new catalog.IntentSpec('goHome', 'com.huawei.hmos.maps.app', 'entry', 'EntryAbility',
   'StartNavigate', [new catalog.IntentParam('destination', 'string', 'dstLocationType', ['home', 'work'],
@@ -79,7 +93,8 @@ const pool = index.allEntries()
 const kinds = pool.map(e => e.kind + ' ' + e.name)
 assert.deepEqual(kinds, [
   'catalog playMusicList', 'catalog startNavigate', 'catalog navigateTo', 'catalog openMusicPage',
-  'catalog openCalendar', 'catalog searchInMusic', 'catalog setBluetooth', 'catalog readVolume', 'catalog goHome',
+  'catalog openCalendar', 'catalog searchInMusic', 'catalog setBluetooth', 'catalog readVolume', 'catalog mediaVolume',
+  'catalog noteTitle', 'catalog noteEdit', 'catalog goHome',
   'catalog setBrightness',
   'celia com.huawei.hmos.settings/phone_settings/DefaultIntentBackgroundUiAbility/GetSettingSeekBar',
   'celia com.huawei.hmos.settings/phone_settings/DefaultIntentBackgroundUiAbility/SetSettingSwitch',
@@ -90,7 +105,7 @@ assert.deepEqual(kinds, [
 // StartNavigate and the music search are the same calls as fixed-less rows at the live address, so celia's and the
 // registry's copies are left out; the embedding search scores celia's corpus itself, and the same rule drops them there.
 assert.equal(index.celiaEntryIfInstalled(navigate), null)
-// A Bluetooth row does not hide the general switch, nor a media-volume row the general slider.
+// A Bluetooth row does not hide the general switch, nor a media-volume row the general slider, fixed or defaulted.
 assert.notEqual(index.celiaEntryIfInstalled(settingSwitch), null)
 assert.notEqual(index.celiaEntryIfInstalled(seekBar), null)
 const byName = name => pool.find(e => e.name === name)

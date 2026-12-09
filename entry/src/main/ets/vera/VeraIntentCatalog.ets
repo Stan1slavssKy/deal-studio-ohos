@@ -5,10 +5,11 @@
  * the phone's own registry (VeraIntentIndex.ets), ranked by similarity like the
  * rest, and offers each as an sdk.call with its real platform keys and values.
  * celia's or the registry's copy of an intent is left out only when a row is
- * the same call: it fixes no parameter, and its address and mode are the live
- * registry's (VeraIntentIndex.catalogCovers). A row for one case of an intent
- * (itemName "bluetooth") and a row whose address an update has moved are
- * offered beside the live entry, never in place of it.
+ * the same call: it fixes no parameter and defaults none, names every key the
+ * live entry declares, and its address and mode are the live registry's
+ * (VeraIntentIndex.catalogCovers). A row for one case of an intent (itemName
+ * "bluetooth", fixed or by default) and a row whose address an update has moved
+ * are offered beside the live entry, never in place of it.
  *
  * Why a hand-made table at all: most installed intents declare no parameter
  * contract anywhere machine-readable, the platform validates none, and a target

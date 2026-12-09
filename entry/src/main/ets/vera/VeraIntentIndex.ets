@@ -3,7 +3,8 @@
  * checked by hand on a phone (VeraIntentCatalog), celia's entries this device has (VeraCeliaIntentIndex) and the rest of
  * the device registry (VeraIntentRegistry), all ranked by similarity alone. Searched only when the model calls the tool,
  * the same way find_sdk_function is, so neither has a head start in the prompt. celia's or the registry's copy of an
- * intent is left out only when a catalogue row is the same call at the same live address (catalogCovers).
+ * intent is left out only when a catalogue row is the same call, narrowing nothing, at the same live address
+ * (catalogCovers).
  *
  * Every candidate is offered as sdk.call: std/intent is not a module a new program can import
  * (VeraCompiler.collectImports). A catalogue row's real address, mode, fixed parameters and probed platform values
@@ -243,9 +244,15 @@ export function celiaEntryIfInstalled(c: CeliaIntentEntry): IntentEntry | null {
   return e
 }
 
-/** The four-part target of every catalogue row that may stand in for a live intent, with its mode, and how many rows it was
- * built from. */
-let coveringRows: Map<string, string[]> = new Map<string, string[]>()
+/** A catalogue row that may stand in for a live intent: its mode and the top-level keys it sends. */
+class CoveringRow {
+  mode: string = ''
+  keys: Set<string> = new Set<string>()
+}
+
+/** The four-part target of every catalogue row that may stand in for a live intent, and how many rows they were built
+ * from. */
+let coveringRows: Map<string, CoveringRow[]> = new Map<string, CoveringRow[]>()
 let coveredFrom = -1
 
 /**
@@ -253,9 +260,12 @@ let coveredFrom = -1
  * so celia's copy and the registry's are left out: next to the row they are that call without its probed keys and
  * values. Only then:
  *
- *  - the row fixes no parameter. A row with fixed keys is one case of the intent (SetSettingSwitch with itemName
- *    "bluetooth"); the general entry is still the only way to the other cases (battery saving, colour inversion), so
- *    both are offered and the similarity ranks the row first for what it is about;
+ *  - the row narrows nothing. A row with fixed keys is one case of the intent (SetSettingSwitch with itemName
+ *    "bluetooth"), and so is a row whose field has a default (GetSettingSeekBar's itemName "media_volume", summed up as
+ *    "reads the media volume"): the general entry is still the only way to the other cases (battery saving, the ring
+ *    volume) and the values they take, so both are offered and the similarity ranks the row first for what it is about;
+ *  - the row names every key the live entry declares (a dotted key by its first part, the one the target reads). A
+ *    key it leaves out is one the model would learn of only from the live entry;
  *  - the row's bundle/module/ability/IntentName is the live entry's target, and the live entry declares the row's
  *    mode. A row is checked on one firmware: when an update moves the intent to another ability, or drops the mode,
  *    the live address is offered beside the row rather than hidden behind a stale one.
@@ -265,23 +275,37 @@ let coveredFrom = -1
  */
 function catalogCovers(reg: RegistryEntry): boolean {
   if (coveredFrom !== INTENT_CATALOG.length) {
-    let rows: Map<string, string[]> = new Map<string, string[]>()
+    let rows: Map<string, CoveringRow[]> = new Map<string, CoveringRow[]>()
     for (let spec of INTENT_CATALOG) {
       if (spec.via === 'launch' || spec.fixed.size > 0 || unreachableTarget(spec.bundle) ||
           ignoredIntent(spec.bundle, spec.intentName)) { continue }
+      let row = new CoveringRow()
+      row.mode = spec.mode
+      let defaulted = false
+      for (let p of spec.params) {
+        if (p.defaultValue.length > 0) { defaulted = true }
+        let dot = p.platformName.indexOf('.')
+        row.keys.add(dot >= 0 ? p.platformName.substring(0, dot) : p.platformName)
+      }
+      if (defaulted) { continue }
       let target = spec.bundle + '/' + spec.moduleName + '/' + spec.ability + '/' + spec.intentName
-      let modes = rows.get(target)
-      if (modes === undefined) { modes = []; rows.set(target, modes) }
-      modes!.push(spec.mode)
+      let list = rows.get(target)
+      if (list === undefined) { list = []; rows.set(target, list) }
+      list!.push(row)
     }
     coveringRows = rows
     coveredFrom = INTENT_CATALOG.length
   }
-  let modes = coveringRows.get(reg.target)
-  if (modes === undefined) { return false }
+  let list = coveringRows.get(reg.target)
+  if (list === undefined) { return false }
   let declared = reg.modes.split(' ')
-  for (let mode of modes!) {
-    if (declared.indexOf(mode) >= 0) { return true }
+  for (let row of list!) {
+    if (declared.indexOf(row.mode) < 0) { continue }
+    let named = true
+    for (let key of reg.params) {
+      if (!row.keys.has(key)) { named = false; break }
+    }
+    if (named) { return true }
   }
   return false
 }
