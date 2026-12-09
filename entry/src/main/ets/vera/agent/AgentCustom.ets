@@ -104,6 +104,7 @@ const DECLINE_RULE: string = '- When some of the needs cannot be done but others
 
 /** The request's list of the targets a section being changed already calls, which it may go on calling. */
 const KEPT_HEADER = 'Already called by the section as it is now'
+const GONE_HEADER = 'Called by the section as it is now, but no longer on this phone'
 
 /**
  * The rule for phone calls: none, or only the targets the phone's lookups found and, when a section is changed, those it
@@ -219,6 +220,11 @@ export class CustomRequest {
    * `needs` are then the change; the section keeps everything else it does.
    */
   previous: string = ''
+  /**
+   * Whether a target the section as it is now calls is still on this phone (an SDK function with an adapter, an intent the
+   * phone still has): only those it may go on calling. The host's (AgentHost.callable).
+   */
+  callable: (target: string) => boolean = (_target: string): boolean => true
 }
 
 /** Jev reads the section against each need: a section that only says it cannot, or does something else, does not count. */
@@ -440,8 +446,11 @@ export async function writeSection(request: CustomRequest, language: string, ask
   let started = Date.now()
   let looked = foundTargets(request.phone)
   let phone = looked.length > 0 ? request.phone : ''
-  // A section being changed may go on calling what it calls: its change alone was looked up.
-  let kept = calledTargets(request.previous)
+  // A section being changed may go on calling what it calls and the phone still has: its change alone was looked up. A call
+  // to a target gone since (its app removed, its adapter dropped) would answer an error on every tap: it is taken out.
+  let called = calledTargets(request.previous)
+  let kept = called.filter((t: string): boolean => looked.indexOf(t) >= 0 || request.callable(t))
+  let gone = called.filter((t: string): boolean => kept.indexOf(t) < 0)
   let found = looked.concat(kept.filter((t: string): boolean => looked.indexOf(t) < 0))
   let scene = request.needs.some((n: string): boolean => isScene(n))
   let system = language + (request.appPlan === null ? CONTRACT : APP_CONTRACT + appPresentation(request.appPlan!)) + phoneRule(phone, kept.length > 0) + ASK_RULE + (scene ? SCENE_GUIDE : '')
@@ -457,6 +466,7 @@ export async function writeSection(request: CustomRequest, language: string, ask
       'the only targets the section may call):\n' + phone : '') +
     (kept.length > 0 ? '\n\n' + KEPT_HEADER + ' (it may go on calling them, with the parameters it passes now):\n- ' +
       kept.join('\n- ') : '') +
+    (gone.length > 0 ? '\n\n' + GONE_HEADER + ' (take these calls out, and what only they did):\n- ' + gone.join('\n- ') : '') +
     (request.appPlan !== null ? appContext(request.appPlan!) :
       (request.whole ? '\n\nThe program has nothing yet but its header: your section is the whole screen, everything the request ' +
         'asks for. It may push several ui.Section(...) in its view.' : '')) +

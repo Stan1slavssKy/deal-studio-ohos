@@ -75,6 +75,11 @@ export class AgentHost {
    */
   lookup: (need: string) => Promise<string> = async (_need: string): Promise<string> => ''
   /**
+   * Whether a target a section already calls is still on this phone: an SDK function with an adapter, an intent the phone
+   * still has. A section being changed keeps only those calls (AgentCustom.ets). Every target, for a host that cannot tell.
+   */
+  callable: (target: string) => boolean = (_target: string): boolean => true
+  /**
    * The model is the one on the phone: it is shown a program's handlers with __PASSTHROUGH__ for the fields they keep, and
    * edits that (LocalPassthrough.ets). Nothing about the cloud's requests changes.
    */
