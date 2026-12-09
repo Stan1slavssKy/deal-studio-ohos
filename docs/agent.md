@@ -248,7 +248,7 @@ Host check: `tools/vera-harness/surface-edit-check.js` (mocked model).
    8 prompts live, one changed (`set an alarm for my medication every day` is a `reminders` section instead of a notice)
    and none given a section wrongly; not yet run on the 121 prompts or on a phone.
    The default pool (`--ps veraAlign 1` gives the plain one: ready kinds, `reminders`, `calendar_event`) offers every section that stands alone, not only the plan's ready kinds (timer, note, rating,
-   record_log and progress_goal as well), bar `actions`, `metrics`, `intent_panel` and `filter_box`. What is still left is then
+   record_log and progress_goal as well), bar `actions`, `metrics` and `filter_box`. What is still left is then
    asked once more among the **readers** (`list_summary`, `number_strip`, ...) a section on the screen can feed: every port the
    reader reads must be published, by name and type, by a section chosen already (`readerKinds`). Host-checked (`align-agent-check.js`) and run on
    the phone on five short prompts: no section was chosen wrongly (`reminders@0.97` for a daily water reminder, `none` for a workout timer

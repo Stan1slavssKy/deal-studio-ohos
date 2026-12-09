@@ -72,8 +72,8 @@ const INCLUDE_ABOVE: number = 0.65
 const LAYOUT_ABOVE: number = 0.8
 /**
  * Bar for a section's top choice when that kind covers a veto that fired (FragmentSpec.covers): the veto and the choice
- * are two answers that agree. On the 59 intent prompts Jev put intent_panel first at 0.26-0.48 on 11 of them, most with
- * needs_integration above 0.8.
+ * are two answers that agree. Measured on the intent_panel section (since removed): on the 59 intent prompts Jev put it
+ * first at 0.26-0.48 on 11 of them, most with needs_integration above 0.8.
  */
 const COVERING_PICK_ABOVE: number = 0.25
 
@@ -1071,7 +1071,7 @@ function rawAnswers(body: string): string {
 
 /**
  * Live call. Never throws and never rejects -- a selector that cannot answer must not stop
- * generation, the rule JevSelector.ets follows too.
+ * generation.
  */
 /**
  * After a failed call, Jev is not asked again for a minute. A phone on a network the service refuses (HTTP 451 "not available in

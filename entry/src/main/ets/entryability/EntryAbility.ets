@@ -84,8 +84,7 @@ export default class EntryAbility extends UIAbility {
     settings.init(this.context.filesDir)
     store.init(this.context.filesDir)
     formBindings.init(this.context.filesDir)
-    // Before anything can be generated or compiled: the vocabulary a program is
-    // allowed to use must not change underneath a program that is being written.
+    // The phone's own intent rows, before find_intent_function builds its pool once.
     loadCatalogFile(this.context.filesDir)
     loadLocalModelConfig(this.context)
     initLocalModel(this.context.filesDir)

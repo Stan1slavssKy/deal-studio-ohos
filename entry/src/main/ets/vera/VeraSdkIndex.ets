@@ -11,7 +11,7 @@
  * time. So a program never gets a typed sdk.* function the way it gets
  * intent.playMusicList: it gets an address found by search -- by embeddings,
  * VeraSdkEmbeddingCache.ets -- the same way intent.call's raw escape hatch
- * works (see docs/selector-design.md).
+ * works.
  */
 
 import { resourceManager } from '@kit.LocalizationKit'
@@ -73,8 +73,7 @@ let loading: Promise<number> | null = null
  * knows -- the check `intent.call` cannot make, because the intent registry
  * is read from the device at runtime and this index is a static artifact
  * built ahead of time. Fails open (true) while the index has not loaded: a
- * selector that cannot answer must not block a generation, the same rule
- * JevSelector follows for the intent side.
+ * selector that cannot answer must not block a generation.
  */
 export function isValidSdkTarget(target: string): boolean {
   if (cache.length === 0) { return true }

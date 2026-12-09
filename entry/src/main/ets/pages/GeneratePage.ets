@@ -995,13 +995,10 @@ export struct GeneratePage {
     try {
       let context = this.hostContext()
       let mgr = context.resourceManager
-      // Both catalogues are generated rather than written out in the rawfile,
-      // so the prompt cannot describe a component the compiler rejects or the
-      // renderer cannot draw, nor an intent the compiler will not accept and
-      // the host will not send.
-      // Loaded here as well as in EntryAbility: this page can be reached in a
-      // process that started somewhere else, and a prompt built without the
-      // file would offer fewer intents than the device actually has.
+      // The phone's own intent rows (VeraCatalogFile), loaded here as well as in
+      // EntryAbility: this page can be reached in a process that started
+      // somewhere else, and a search pool built without the file would offer
+      // fewer intents than the phone has.
       consent.init(context.filesDir)
       let extra = loadCatalogFile(context.filesDir)
       if (extra.problems.length > 0) {
@@ -1010,11 +1007,12 @@ export struct GeneratePage {
       }
       let skill = await loadRawfileText(mgr, 'vera-skill.txt')
       if (this.disposed) { return }
-      // The UI catalogue is the same for every request, so it is spliced in
-      // once. The intent catalogue is not spliced at
-      // all any more: find_intent_function (DeepSeekEngine.ets,
-      // VeraIntentIndex.ets) looks it up, along with the raw device
-      // registry, when the model decides it needs one.
+      // The UI catalogue is generated rather than written out in the rawfile,
+      // so the prompt cannot describe a component the compiler rejects or the
+      // renderer cannot draw; it is the same for every request, so it is
+      // spliced in once. Intents are not spliced at all: find_intent_function
+      // (DeepSeekEngine.ets, VeraIntentIndex.ets) looks them up when the model
+      // decides it needs one.
       this.skillText = skill
       try {
         let surfaceGuide = await loadRawfileText(mgr, 'vera-surface-skill.txt')
@@ -1340,7 +1338,6 @@ export struct GeneratePage {
     // No pre-generation intent selection step any more: find_intent_function
     // and find_sdk_function (DeepSeekEngine.ets) are looked up by the model
     // itself, mid-generation, the first time either is worth calling.
-    // JevSelector.ets is unchanged and still callable; nothing here calls it.
     this.status = 'Generating (attempt 1/' + MAX_RETRIES + ')...'
     // A new screen goes through the route (agent/VeraBuildRoute.ets): the agent, then the whole screen as one hole; what
     // neither builds comes back as not built, and the model then writes the whole program.

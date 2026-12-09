@@ -1382,7 +1382,7 @@ export function stdFunctionLines(namesOf: (name: string) => string[] = (_name: s
  * find_sdk_function, VeraSdkIndex, built offline by tools/build-sdk-index.py
  * from interface_sdk-js) and device intents (found through
  * find_intent_function, VeraIntentIndex) -- both the curated, probed rows
- * and the raw device registry. See docs/selector-design.md.
+ * and the raw device registry.
  *
  *   sdk.call("CameraKit.CameraManager.setTorchMode", ["mode", "0"], "onAnswer")
  *   sdk.call("com.huawei.hmos.meetimeservice/phone_default/IntentUIAbility/SendTextMessage",

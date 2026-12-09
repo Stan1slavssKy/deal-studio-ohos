@@ -164,12 +164,11 @@ function low(kind, confidence, vetoes) {
   for (let i = 2; i <= SLOTS; i++) b.answers['section' + i] = {choice: 'none', confidence: 0.6}
   return readSectionPick(JSON.stringify(b))
 }
-o = low('intent_panel', 0.35, {needs_integration: 0.95})
-assert.deepEqual(kinds(o), pad(['intent_panel'])); assert.match(o.note, /section1=intent_panel\(covers needs_integration\)/)
-o = low('intent_panel', 0.35, {needs_integration: 0.6})
-assert.deepEqual(kinds(o), pad(['intent_panel'])); assert.equal(o.needsLogic, false)
-assert.equal(low('intent_panel', 0.35, {}).sections, null)
-assert.equal(low('intent_panel', 0.2, {needs_integration: 0.95}).sections, null)
+o = low('search_list', 0.35, {needs_search_or_form: 0.95})
+assert.deepEqual(kinds(o), pad(['search_list'])); assert.match(o.note, /section1=search_list\(covers needs_search_or_form\)/)
+assert.equal(o.needsLogic, false)
+assert.equal(low('search_list', 0.35, {}).sections, null)
+assert.equal(low('search_list', 0.2, {needs_search_or_form: 0.95}).sections, null)
 assert.equal(low('checklist', 0.35, {needs_integration: 0.95}).sections, null)
 assert.equal(low('search_list', 0.35, {needs_search_or_form: 0.6}).sections, null, 'a veto under its bar did not fire')
 // A weak pick whose ports connect to nothing on the screen is dropped: a reader would show its fallbacks, a writer

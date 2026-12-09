@@ -15,16 +15,14 @@
  * is unused here and the output goes through extractVeraSource() in case the
  * model wraps the program in a markdown fence anyway.
  *
- * Two tools (docs/selector-design.md): find_sdk_function, an embedding
+ * Two tools: find_sdk_function, an embedding
  * search over interface_sdk-js (VeraSdkEmbeddingCache.ets); and
  * find_intent_function, an embedding search over the curated intent
  * catalogue, celia's intents and the device registry
  * (VeraIntentEmbeddingCache.ets) -- strictly apart, each answering its own
- * kind only, and given the same
- * treatment, for the same reason: either source spliced into the prompt
- * ahead of generation (as the registry's JevSelector pick, or its lexical
- * fallback, used to be) sits there as ready text before the model starts
- * reasoning, and wins over a tool result it has to synthesize even when
+ * kind only, and given the same treatment, for the same reason: either source
+ * spliced into the prompt ahead of generation (as the registry's selector pick
+ * used to be) sits there as ready text before the model starts reasoning, and wins over a tool result it has to synthesize even when
  * that result is correct. One discovery mechanism for both removes that
  * asymmetry. They are offered to the model on the phone too (LocalModel.ets
  * renders tools in its chat template); LlamaEngine's GBNF path has none. A
