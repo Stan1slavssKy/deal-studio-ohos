@@ -388,6 +388,8 @@ def catalog_file(rows) -> dict:
             'name': row['tool'][0].lower() + row['tool'][1:],
             'target': f"{row['bundle']}/{row['module']}/{row['ability']}/{row['intentName']}",
             'mode': row['mode'],
+            # Written by a person, in English: celia's descriptions are not copied (see the top of this file). The
+            # app refuses the row until it is (VeraCatalogFile.parseRow).
             'summary': 'TODO: one line for the prompt',
         }
         if row['fixed']:
@@ -451,7 +453,9 @@ def main():
         json.dumps(catalog_file(rows), ensure_ascii=False, indent=1))
     print(f'\n{len(rows)} candidates -> {out}/intent-candidates.json, rows.ets.txt, '
           f'intent-catalog.json')
-    print('  the catalogue file goes to the phone, never into this repository:')
+    print('  write each row\'s "summary" first: the app refuses a row whose summary is empty or starts with TODO')
+    print('  (VeraCatalogFile.parseRow), because the summary is the text find_intent_function searches.')
+    print('  Then the file goes to the phone, never into this repository:')
     print('    hdc file send intent-catalog.json '
           '/data/app/el2/100/base/com.vera.probe.dyn/haps/entry/files/vera/')
 

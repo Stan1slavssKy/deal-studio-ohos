@@ -90,6 +90,13 @@ function parseRow(row: Record<string, Object>, problems: string[]): IntentSpec |
     problems.push(name + ': target must be bundle/module/ability/IntentName')
     return null
   }
+  // The summary is what find_intent_function embeds and shows, and the row may stand in for celia's description of the
+  // same intent: a placeholder from tools/intent-import.py would be searched as noise.
+  let summary = stringField(row, 'summary').trim()
+  if (summary.length === 0 || summary.toUpperCase().startsWith('TODO')) {
+    problems.push(name + ': summary must say in plain words what the intent does')
+    return null
+  }
   let mode = stringField(row, 'mode')
   if (mode !== 'foreground' && mode !== 'background') {
     problems.push(name + ': mode must be foreground or background')
@@ -113,7 +120,7 @@ function parseRow(row: Record<string, Object>, problems: string[]): IntentSpec |
     }
   }
   return new IntentSpec(name, parts[0].trim(), parts[1].trim(),
-    parts[2].trim(), parts[3].trim(), params, stringField(row, 'summary'),
+    parts[2].trim(), parts[3].trim(), params, summary,
     'probed', mode, stringField(row, 'via') === 'launch' ? 'launch' : 'intent',
     mapField(row, 'fixed'))
 }

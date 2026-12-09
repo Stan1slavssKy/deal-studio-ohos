@@ -4,8 +4,11 @@
  * row. find_intent_function searches them in one pool with celia's index and
  * the phone's own registry (VeraIntentIndex.ets), ranked by similarity like the
  * rest, and offers each as an sdk.call with its real platform keys and values.
- * An intent a row covers is not offered again from celia or the registry, so
- * the model cannot pick the unchecked copy without the row's fixed parameters.
+ * celia's or the registry's copy of an intent is left out only when a row is
+ * the same call: it fixes no parameter, and its address and mode are the live
+ * registry's (VeraIntentIndex.catalogCovers). A row for one case of an intent
+ * (itemName "bluetooth") and a row whose address an update has moved are
+ * offered beside the live entry, never in place of it.
  *
  * Why a hand-made table at all: most installed intents declare no parameter
  * contract anywhere machine-readable, the platform validates none, and a target
@@ -116,7 +119,8 @@ const DESTINATIONS: Map<string, string> = new Map<string, string>([
  * profile intents, Petal Maps' StartNavigate among them, so every navigation
  * search came back empty and the navigation widgets stopped working. A row here
  * is typed and was checked on a device; it is offered in place of celia's or
- * the registry's copy of the same intent.
+ * the registry's copy of the same intent when it is the same call at the same
+ * live address (see the top of this file).
  */
 export const INTENT_CATALOG: IntentSpec[] = [
   // Contract: the standard-intent catalogue (sceneType is a closed set there);
